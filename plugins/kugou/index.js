@@ -345,16 +345,16 @@ module.exports.activate = function (host) {
     return await host.crypto.aes.decrypt(bytes, key, { iv: iv, output: 'utf8' });
   }
 
-  function loginSaltKey(dateTimeMs) {
-    return host.crypto.md5(APP_ID + ANDROID_SALT + CLIENT_VER + dateTimeMs);
+  async function loginSaltKey(dateTimeMs) {
+    return await host.crypto.md5(APP_ID + ANDROID_SALT + CLIENT_VER + dateTimeMs);
   }
 
-  function guidOf(dev) {
-    return host.crypto.md5('kesong-guid-' + dev.mid);
+  async function guidOf(dev) {
+    return await host.crypto.md5('kesong-guid-' + dev.mid);
   }
 
-  function devOf(dev) {
-    return String(host.crypto.md5('kesong-dev-' + dev.mid)).toUpperCase();
+  async function devOf(dev) {
+    return String(await host.crypto.md5('kesong-dev-' + dev.mid)).toUpperCase();
   }
 
   async function liteT1(nowMs) {
@@ -362,7 +362,9 @@ module.exports.activate = function (host) {
   }
 
   async function liteT2(dev, nowMs) {
-    var text = guidOf(dev) + '|0f607264fc6318a92b9e13c65db7cd3c|' + LOGIN_MAC + '|' + devOf(dev) + '|' + nowMs;
+    var guid = await guidOf(dev);
+    var devId = await devOf(dev);
+    var text = guid + '|0f607264fc6318a92b9e13c65db7cd3c|' + LOGIN_MAC + '|' + devId + '|' + nowMs;
     return await aesHex(text, LOGIN_T2_KEY, LOGIN_T2_IV);
   }
 
@@ -415,8 +417,8 @@ module.exports.activate = function (host) {
       plat: 1, support_multi: 1,
       t1: await liteT1(dateTime), t2: await liteT2(dev, dateTime),
       clienttime_ms: dateTime, mobile: masked,
-      key: loginSaltKey(dateTime), pk: String(pk).toUpperCase(),
-      params: encrypted, dfid: dev.dfid, dev: devOf(dev), gitversion: LOGIN_GIT
+      key: await loginSaltKey(dateTime), pk: String(pk).toUpperCase(),
+      params: encrypted, dfid: dev.dfid, dev: await devOf(dev), gitversion: LOGIN_GIT
     };
     var query = {
       dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID,
@@ -646,7 +648,8 @@ module.exports.activate = function (host) {
 
   async function youthPost(path, token, userid, extra) {
     var dev = await loadDevice();
-    var midDec = BigInt('0x' + host.crypto.md5(dev.mid)).toString();
+    var midHash = await host.crypto.md5(dev.mid);
+    var midDec = BigInt('0x' + midHash).toString();
     var clienttime = unixNow();
     var params = extend({
       dfid: dev.dfid, mid: midDec, uuid: '-', appid: APP_ID, clientver: CLIENT_VER,
@@ -697,7 +700,7 @@ module.exports.activate = function (host) {
       var body = {
         dfid: dev.dfid, p3: p3, plat: 1, t1: await liteT1(now), t2: await liteT2(dev, now),
         t3: 'MCwwLDAsMCwwLDAsMCwwLDA=', pk: pk, params: sessionEnc,
-        userid: asInt(s.userid), clienttime_ms: now, dev: devOf(dev)
+        userid: asInt(s.userid), clienttime_ms: now, dev: await devOf(dev)
       };
       var query = { dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID, clientver: CLIENT_VER, clienttime: Math.floor(now / 1000) };
       var payload = JSON.stringify(body);
