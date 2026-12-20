@@ -40,9 +40,9 @@
     },
     {
       "id": "kesong-kugou",
-      "version": "1.0.2",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.2/kesong-kugou-1.0.2.mplugin",
-      "sha256": "03c2c7700aca8dc1488fd46a3f1049d6bf402d8344b42d30288520996cd33dc3",
+      "version": "1.0.3",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.3/kesong-kugou-1.0.3.mplugin",
+      "sha256": "b5b6a42a46305b4c2614fa0ca24283f52ca05cbff425a3ae2036ad6c5a62bc8d",
       "name": "酷狗音乐",
       "author": "可颂",
       "description": "搜索、取流、歌词、账号歌单、每日推荐与私人 FM。"

@@ -540,6 +540,110 @@ module.exports.activate = function (host) {
     return out;
   }
 
+  async function relationPost(path, bodyObj) {
+    var s = await requireSession();
+    var dev = await loadDevice();
+    var clienttime = unixNow();
+    var bodyText = JSON.stringify(bodyObj);
+    var query = {
+      dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID,
+      clientver: CLIENT_VER, clienttime: clienttime, token: s.token,
+      userid: asInt(s.userid) || s.userid
+    };
+    query.signature = await signSorted(ANDROID_SALT, query, bodyText);
+    var json = await requestJson('https://relationuser.kugou.com' + path, {
+      method: 'POST', query: query,
+      headers: {
+        'User-Agent': UA_ANDROID, 'Cookie': 'token=' + s.token + '; userid=' + s.userid,
+        'KG-TID': '473', dfid: dev.dfid, mid: dev.mid
+      },
+      body: bodyText, timeout: 12000
+    }, '不喜欢列表请求');
+    if (asInt(json && json.status) !== 1) {
+      var msg = asText(json && (json.error_message || json.message || json.errmsg));
+      var code = json && (json.error_code != null ? json.error_code : json.status);
+      throw new Error(msg || ('不喜欢列表请求失败（' + code + '）'));
+    }
+    return json;
+  }
+
+  async function editDislikes(add, items) {
+    var s = await requireSession();
+    var list = Array.isArray(items) ? items : [];
+    var valid = [];
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i] || {};
+      var hash = asText(item.hash).toLowerCase();
+      if (!hash) continue;
+      var clienttime = unixNow();
+      valid.push({ k: hash, v: JSON.stringify({ n: asText(item.name), m: asText(item.mixsongid), t: String(clienttime) }) });
+    }
+    if (!valid.length) throw new Error('缺少酷狗歌曲 hash，无法同步到账号');
+    var clienttime = unixNow();
+    var proof = await host.crypto.rsa.encrypt(
+      JSON.stringify({ clienttime: clienttime, token: s.token }),
+      RSA_LITE_MODULUS, { padding: 'none', output: 'hex' }
+    );
+    await relationPost('/v1/edit_list_items', {
+      userid: asInt(s.userid) || 0, source: 3, label: 'song', items: valid,
+      action: add ? 'add' : 'delete', p: proof
+    });
+    return true;
+  }
+
+  function dislikeRowsOf(data) {
+    if (Array.isArray(data)) return data;
+    if (data && typeof data === 'object') {
+      var keys = ['info', 'list', 'songs', 'items', 'rows'];
+      for (var i = 0; i < keys.length; i++) if (Array.isArray(data[keys[i]])) return data[keys[i]];
+      if (Array.isArray(data.data)) return data.data;
+      if (data.data && typeof data.data === 'object') return dislikeRowsOf(data.data);
+    }
+    return [];
+  }
+
+  async function getDislikes() {
+    var s = await requireSession();
+    var out = [];
+    var seen = {};
+    for (var page = 1; page <= 20; page++) {
+      var clienttime = unixNow();
+      var proof = await host.crypto.rsa.encrypt(
+        JSON.stringify({ clienttime: clienttime, token: s.token }),
+        RSA_LITE_MODULUS, { padding: 'none', output: 'hex' }
+      );
+      var json = await relationPost('/v2/get_list_items', {
+        userid: asInt(s.userid) || 0, source: 3, label: 'song',
+        p: proof, page: page, pagesize: 500
+      });
+      var rows = dislikeRowsOf(json.data);
+      for (var i = 0; i < rows.length; i++) {
+        var raw = rows[i] || {};
+        var hash = asText(raw.song_k || raw.k || raw.hash).toLowerCase();
+        var valueRaw = raw.song_v != null ? raw.song_v : (raw.v != null ? raw.v : raw.value);
+        var value = {};
+        if (valueRaw && typeof valueRaw === 'object') value = valueRaw;
+        else if (typeof valueRaw === 'string' && valueRaw) {
+          try { value = JSON.parse(valueRaw); } catch (e) { value = { n: valueRaw }; }
+        }
+        var name = asText(value.n);
+        if (!hash && !name) continue;
+        if (hash && seen[hash]) continue;
+        if (hash) seen[hash] = true;
+        var title = name, artist = '';
+        var cut = name.indexOf(' - ');
+        if (cut > 0) { artist = name.substring(0, cut).trim(); title = name.substring(cut + 3).trim(); }
+        var atSec = asInt(value.t || raw.t);
+        out.push({
+          ref: hash, title: title, artist: artist, at: atSec > 0 ? atSec * 1000 : Date.now(),
+          m: asText(value.m), synced: true
+        });
+      }
+      if (rows.length < 500) break;
+    }
+    return out;
+  }
+
   async function youthPost(path, token, userid, extra) {
     var dev = await loadDevice();
     var midDec = BigInt('0x' + host.crypto.md5(dev.mid)).toString();
@@ -2314,6 +2418,8 @@ module.exports.activate = function (host) {
       },
       'mutations@1': {
         likeSong: likeSong,
+        editDislikes: editDislikes,
+        getDislikes: getDislikes,
         addSongToPlaylist: addSongToPlaylist,
         removeSongFromPlaylist: removeSongFromPlaylist,
         createPlaylist: createPlaylist,
