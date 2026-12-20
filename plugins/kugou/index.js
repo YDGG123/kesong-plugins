@@ -299,18 +299,11 @@ module.exports.activate = function (host) {
       avatar: asText(c.avatar || c.avatarUrl),
       vipType: c.vipType != null ? c.vipType : null,
       membershipLabel: asText(c.membershipLabel),
-      isMember: c.isMember === true,
+      isMember: typeof c.isMember === 'boolean' ? c.isMember : null,
       expireAtMs: typeof c.expireAtMs === 'number' ? c.expireAtMs : null
     };
     await host.secrets.set('session', JSON.stringify(sessionCache));
-    var out = { userId: parsed.userid };
-    if (sessionCache.nickname) out.nickname = sessionCache.nickname;
-    if (sessionCache.avatar) out.avatarUrl = sessionCache.avatar;
-    if (sessionCache.vipType != null) out.vipType = String(sessionCache.vipType);
-    if (sessionCache.membershipLabel) out.membershipLabel = sessionCache.membershipLabel;
-    if (typeof c.isMember === 'boolean') out.isMember = c.isMember;
-    if (sessionCache.expireAtMs != null) out.expireAtMs = sessionCache.expireAtMs;
-    return out;
+    return sessionOut(sessionCache);
   }
 
   async function logout() {
@@ -459,68 +452,216 @@ module.exports.activate = function (host) {
     sessionCache = {
       token: token, userid: userid, nickname: nickname || '',
       avatar: avatar || '', dfid: dev.dfid, mid: dev.mid,
+      registered: dev.registered === true,
       vipType: null, membershipLabel: '', isMember: null, expireAtMs: null
     };
+    await refreshVipIntoSession(sessionCache);
     try { await host.secrets.set('session', JSON.stringify(sessionCache)); } catch (e) {}
-    var out = {
-      userId: userid,
-      credentials: { token: token, userid: userid, nickname: nickname || '', avatar: avatar || '', dfid: dev.dfid, mid: dev.mid, registered: dev.registered === true }
-    };
-    if (nickname) out.nickname = nickname;
-    if (avatar) out.avatarUrl = avatar;
+    return sessionOut(sessionCache);
+  }
+
+  function vipTruthy(value) {
+    return value === true || value === 1 || value === '1' || value === 'true';
+  }
+
+  function parseVipTime(value) {
+    if (typeof value === 'number' && isFinite(value) && value > 0) {
+      return value > 1e12 ? Math.trunc(value) : Math.trunc(value * 1000);
+    }
+    if (typeof value === 'string' && value.trim()) {
+      var text = value.trim();
+      var numeric = Number(text);
+      if (isFinite(numeric) && numeric > 0) {
+        return numeric > 1e12 ? Math.trunc(numeric) : Math.trunc(numeric * 1000);
+      }
+      var parsed = Date.parse(text.replace(/-/g, '/'));
+      if (!isNaN(parsed)) return parsed;
+      parsed = Date.parse(text);
+      if (!isNaN(parsed)) return parsed;
+    }
+    return 0;
+  }
+
+  function collectVipNodes(node, depth, out) {
+    if (!node || depth > 6) return out;
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) collectVipNodes(node[i], depth + 1, out);
+      return out;
+    }
+    if (typeof node !== 'object') return out;
+    var has = function (key) { return Object.prototype.hasOwnProperty.call(node, key); };
+    var looksLikeVip = has('is_vip') || has('is_paid_vip') || has('product_type') ||
+      has('vip_type') || has('user_type') || has('user_y_type');
+    for (var k in node) {
+      if (Object.prototype.hasOwnProperty.call(node, k)) {
+        var value = node[k];
+        if (value && typeof value === 'object') collectVipNodes(value, depth + 1, out);
+      }
+    }
+    if (looksLikeVip) out.unshift(node);
     return out;
   }
 
-  async function refreshVipIntoSession(session) {
-    var dev = await loadDevice();
-    var params = {
-      appid: CONCEPT_APP_ID, clientver: CONCEPT_VER, mid: dev.mid, dfid: dev.dfid,
-      uuid: '-', srcappid: SRC_APP_ID, clienttime: unixNow(), kugouid: session.userid,
-      clienttoken: session.token, clientappid: CONCEPT_APP_ID
+  function bestVipExpire(node) {
+    if (!node || typeof node !== 'object') return 0;
+    var now = Date.now();
+    var values = [];
+    for (var key in node) {
+      if (!Object.prototype.hasOwnProperty.call(node, key)) continue;
+      if (!/time|expire|end/i.test(key)) continue;
+      var parsed = parseVipTime(node[key]);
+      if (parsed > 0) values.push(parsed);
+    }
+    if (!values.length) return 0;
+    var bestFuture = 0;
+    var bestAny = 0;
+    for (var i = 0; i < values.length; i++) {
+      if (values[i] > bestAny) bestAny = values[i];
+      if (values[i] > now && values[i] > bestFuture) bestFuture = values[i];
+    }
+    return bestFuture > 0 ? bestFuture : bestAny;
+  }
+
+  function parseVipInfo(data) {
+    var nodes = collectVipNodes(data, 0, []);
+    var conceptNodes = [], mainNodes = [];
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var has = function (key) { return Object.prototype.hasOwnProperty.call(node, key); };
+      if (has('product_type') || has('is_paid_vip')) conceptNodes.push(node);
+      else if (has('vip_type') || has('user_type') || has('user_y_type')) mainNodes.push(node);
+    }
+    var activeConcepts = [];
+    for (var j = 0; j < conceptNodes.length; j++) {
+      var c = conceptNodes[j];
+      if (vipTruthy(c.is_vip) || asText(c.product_type) === 'svip') activeConcepts.push(c);
+    }
+    activeConcepts.sort(function (a, b) {
+      var svip = (asText(b.product_type) === 'svip' ? 1 : 0) - (asText(a.product_type) === 'svip' ? 1 : 0);
+      if (svip !== 0) return svip;
+      return bestVipExpire(b) - bestVipExpire(a);
+    });
+    var activeConcept = activeConcepts.length ? activeConcepts[0] : null;
+    var conceptPaid = activeConcept != null && vipTruthy(activeConcept.is_paid_vip);
+    var mainVipType = 0;
+    var mainExpire = 0;
+    for (var m = 0; m < mainNodes.length; m++) {
+      var mainNode = mainNodes[m];
+      var rawType = mainNode.vip_type != null ? mainNode.vip_type
+        : (mainNode.user_type != null ? mainNode.user_type : mainNode.user_y_type);
+      var value = asInt(rawType);
+      if (value > mainVipType) mainVipType = value;
+      var exp = bestVipExpire(mainNode);
+      if (exp > mainExpire) mainExpire = exp;
+    }
+    var conceptActive = activeConcept != null;
+    var expireAtMs = conceptActive ? bestVipExpire(activeConcept) : mainExpire;
+    var vipType = conceptActive ? (conceptPaid ? '2' : '1') : String(mainVipType);
+    var label;
+    if (conceptActive) {
+      label = conceptPaid ? '概念版 VIP' : '概念版 VIP（赠送）';
+    } else if (mainVipType === 0) {
+      label = '普通用户';
+    } else if (mainVipType === 1) {
+      label = 'VIP 会员';
+    } else if (mainVipType === 2) {
+      label = '豪华 VIP';
+    } else {
+      label = '会员';
+    }
+    return {
+      isMember: conceptActive || mainVipType > 0,
+      vipType: vipType,
+      membershipLabel: label,
+      expireAtMs: expireAtMs > 0 ? expireAtMs : null
     };
-    params.signature = await signSorted(ANDROID_SALT, params, '');
-    try {
-      var json = await requestJson(GW + '/kugouvip/v1/batch_union_vipinfo', {
-        method: 'POST', query: params,
-        headers: { 'User-Agent': UA_CONCEPT, 'KG-FAKE': session.userid, dfid: dev.dfid, mid: dev.mid },
-        body: JSON.stringify({
-          product_type: 'svip', busi_type: 'concept',
-          useridlist: [asInt(session.userid)], get_type: 3
-        }), timeout: 12000
-      }, '会员状态');
-      if (asInt(json && json.status) === 1 && json.data) {
-        var nodes = [];
-        (function walk(node, depth) {
-          if (!node || depth > 5) return;
-          if (Array.isArray(node)) { for (var i = 0; i < node.length; i++) walk(node[i], depth + 1); return; }
-          if (typeof node !== 'object') return;
-          if (node.product_type != null || node.vip_type != null || node.is_paid_vip != null) nodes.push(node);
-          for (var k in node) if (Object.prototype.hasOwnProperty.call(node, k)) walk(node[k], depth + 1);
-        })(json.data, 0);
-        var active = null, bestExpire = 0, mainType = 0;
-        for (var i = 0; i < nodes.length; i++) {
-          var n = nodes[i];
-          var exp = asInt(n.expire_time || n.exp_date || n.expireTime || n.end_time || 0);
-          if (exp > 99999999999) exp = Math.floor(exp / 1000);
-          if (exp > 9999999999) exp = Math.floor(exp / 1000);
-          if (exp > 0 && exp < 1000000000) exp = exp * 1000;
-          var isVip = n.is_vip === true || asInt(n.is_vip) === 1 || asText(n.product_type) === 'svip';
-          if (n.product_type != null || n.is_paid_vip != null) {
-            if (isVip && (!active || exp > bestExpire)) { active = n; bestExpire = exp; }
-          } else {
-            var vt = asInt(n.vip_type || n.user_type || 0);
-            if (vt > mainType) mainType = vt;
-            if (exp > bestExpire) bestExpire = exp;
+  }
+
+  async function fetchVipInfo(session) {
+    var dev = await loadDevice();
+    var token = asText(session.token);
+    var userid = asText(session.userid);
+    if (!token || !userid) return null;
+    var useridList = [asInt(userid)];
+    function conceptParams(extra) {
+      return extend({
+        appid: CONCEPT_APP_ID, clientver: CONCEPT_VER, mid: dev.mid, dfid: dev.dfid,
+        uuid: '-', srcappid: SRC_APP_ID, clienttime: unixNow()
+      }, extra || {});
+    }
+    var attempts = [
+      async function () {
+        var body = JSON.stringify({
+          product_type: 'svip', busi_type: 'concept', useridlist: useridList, get_type: 3
+        });
+        var params = conceptParams({
+          kugouid: userid, clienttoken: token, clientappid: CONCEPT_APP_ID
+        });
+        params.signature = await signSorted(ANDROID_SALT, params, body);
+        return await requestJson(GW + '/kugouvip/v1/batch_union_vipinfo', {
+          method: 'POST', query: params,
+          headers: {
+            'User-Agent': UA_CONCEPT, 'KG-FAKE': userid, dfid: dev.dfid, mid: dev.mid,
+            clienttime: String(params.clienttime)
+          },
+          body: body, timeout: 12000
+        }, '会员状态');
+      },
+      async function () {
+        var body = JSON.stringify({
+          get_type: '2', busi_type: 'concept', useridlist: useridList,
+          kugouid: userid, clienttoken: token, clientappid: CONCEPT_APP_ID
+        });
+        var params = conceptParams();
+        params.signature = await signSorted(ANDROID_SALT, params, body);
+        return await requestJson('https://kugouvip.kugou.com/v2/batch_union_vipinfo', {
+          method: 'POST', query: params,
+          headers: {
+            'User-Agent': UA_CONCEPT, dfid: dev.dfid, mid: dev.mid,
+            clienttime: String(params.clienttime)
+          },
+          body: body, timeout: 12000
+        }, '会员状态');
+      },
+      async function () {
+        var params = extend({}, await baseParams(dev), {
+          busi_type: 'concept', token: token, userid: userid
+        });
+        params.signature = await signSorted(ANDROID_SALT, params);
+        return await requestJson('https://kugouvip.kugou.com/v1/get_union_vip', {
+          query: params,
+          headers: {
+            'User-Agent': UA_ANDROID,
+            'Cookie': 'token=' + token + '; userid=' + userid
+          },
+          timeout: 12000
+        }, '会员状态');
+      }
+    ];
+    var data = null;
+    for (var i = 0; i < attempts.length; i++) {
+      try {
+        var json = await attempts[i]();
+        var rawData = json && json.data;
+        if (asInt(json && json.status) === 1 && rawData && typeof rawData === 'object') {
+          if (Array.isArray(rawData) ? rawData.length > 0 : Object.keys(rawData).length > 0) {
+            data = rawData;
+            break;
           }
         }
-        var conceptActive = active != null;
-        var paid = conceptActive && (active.is_paid_vip === true || asInt(active.is_paid_vip) === 1 || asInt(active.is_vip) > 0);
-        session.isMember = conceptActive || mainType > 0;
-        session.vipType = conceptActive ? (paid ? '2' : '1') : String(mainType > 0 ? mainType : 0);
-        session.membershipLabel = conceptActive ? (paid ? '概念版 VIP' : '概念版 VIP（赠送）') : (mainType > 0 ? 'VIP 会员' : '普通用户');
-        session.expireAtMs = bestExpire > 0 ? bestExpire : null;
-      }
-    } catch (e) {}
+      } catch (e) {}
+    }
+    if (!data) return null;
+    return parseVipInfo(data);
+  }
+
+  async function refreshVipIntoSession(session) {
+    var info = await fetchVipInfo(session);
+    if (!info) return session;
+    session.isMember = info.isMember;
+    session.vipType = info.vipType;
+    session.membershipLabel = info.membershipLabel;
+    session.expireAtMs = info.expireAtMs;
     return session;
   }
 
@@ -535,7 +676,8 @@ module.exports.activate = function (host) {
     out.credentials = {
       token: session.token, userid: session.userid, nickname: session.nickname || '',
       avatar: session.avatar || '', dfid: session.dfid || '',
-      mid: session.mid || '', vipType: session.vipType ?? null,
+      mid: session.mid || '', registered: session.registered === true,
+      vipType: session.vipType != null ? String(session.vipType) : null,
       membershipLabel: session.membershipLabel || '', isMember: session.isMember ?? null,
       expireAtMs: session.expireAtMs ?? null
     };
@@ -811,27 +953,19 @@ module.exports.activate = function (host) {
       userid: userid,
       nickname: nickname,
       avatar: avatar,
+      dfid: dev.dfid,
+      mid: dev.mid,
+      registered: dev.registered === true,
       vipType: null,
       membershipLabel: '',
       isMember: null,
       expireAtMs: null
     };
+    await refreshVipIntoSession(sessionCache);
     try {
       await host.secrets.set('session', JSON.stringify(sessionCache));
     } catch (e) {}
-    var credentials = {
-      token: token,
-      userid: userid,
-      nickname: nickname,
-      avatar: avatar,
-      dfid: dev.dfid,
-      mid: dev.mid,
-      registered: dev.registered === true
-    };
-    var out = { userId: userid, credentials: credentials };
-    if (nickname) out.nickname = nickname;
-    if (avatar) out.avatarUrl = avatar;
-    return { status: 'confirmed', session: out };
+    return { status: 'confirmed', session: sessionOut(sessionCache) };
   }
 
   // ---------- 签名请求 ----------
