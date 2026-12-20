@@ -1,0 +1,1911 @@
+'use strict';
+
+// 可颂官方插件：酷狗音乐（搜索 / 取流 / 歌词 / 账号资料库 / 每日推荐与私人 FM / 云端写入）。
+module.exports.activate = function (host) {
+  var SOURCE_ID = 'kugou';
+  var APP_ID = 3116;
+  var CLIENT_VER = 11440;
+  var CONCEPT_VER = 11621;
+  var ANDROID_SALT = 'LnT6xpN3khm36zse0QzvmgTZ3waWdRSA';
+  var UA_ANDROID = 'Android16-1070-11440-130-0-LOGIN-wifi';
+  var UA_CONCEPT = 'Android16-1070-11621-130-0-mobileCallProtocol-wifi';
+  var UA_PLAY = 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi';
+  var GW = 'https://gateway.kugou.com';
+  var SEARCH = 'https://complexsearch.kugou.com/v2/search/song';
+  var TRACKER = 'https://trackercdn.kugou.com/i/v2/';
+  var SONG_INFO = 'https://m.kugou.com/app/i/getSongInfo.php';
+  var LYRIC_SEARCH = 'https://krcs.kugou.com/search';
+  var LYRIC_DOWNLOAD = 'https://lyrics.kugou.com/download';
+  var REGISTER_DEV = 'https://userservice.kugou.com/risk/v3/r_register_dev';
+  var RSA_LITE_MODULUS = 'C40A2D0DA76511F3BB1CC2BBD3AFBD8BEA83B4D6B05B6C13EB8920C53F1AF7679B32BA0D0EDB843240EF1B836EFED3EE240734C14C1399FD6594D16AF22F52525D14D72E0155C6DCC8638D4F7BB94F3A0B1F4C29F991972F2A160A25EB0A9E724336BE7F69BBD319FFAB1C6DD8470B021DC434F3FABA89F4A2A01B33BDBDD08B';
+  var KRC_KEY = [0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69];
+  var TRACKER_KEY_SALT = '185672dd44712f60bb1736df5a377e82';
+  var ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+
+  var deviceCache = null;
+  var sessionCache = null;
+  var curFmMark = '';
+
+  // ---------- 基础工具 ----------
+
+  function asInt(v) {
+    if (typeof v === 'number' && isFinite(v)) return Math.trunc(v);
+    var n = parseInt(String(v == null ? '' : v), 10);
+    return isNaN(n) ? 0 : n;
+  }
+
+  function asNum(v) {
+    if (typeof v === 'number' && isFinite(v)) return v;
+    var n = parseFloat(String(v == null ? '' : v));
+    return isNaN(n) ? 0 : n;
+  }
+
+  function asText(v) {
+    return String(v == null ? '' : v).trim();
+  }
+
+  function firstText(list) {
+    for (var i = 0; i < list.length; i++) {
+      var t = asText(list[i]);
+      if (t) return t;
+    }
+    return '';
+  }
+
+  function firstPositiveInt(list) {
+    for (var i = 0; i < list.length; i++) {
+      var raw = list[i];
+      if (typeof raw === 'number' && raw > 0) return Math.trunc(raw);
+      if (typeof raw === 'string') {
+        var parsed = parseInt(raw.trim(), 10);
+        if (!isNaN(parsed) && parsed > 0) return parsed;
+      }
+    }
+    return 0;
+  }
+
+  function unixNow() {
+    return Math.floor(Date.now() / 1000);
+  }
+
+  function extend(target) {
+    for (var i = 1; i < arguments.length; i++) {
+      var src = arguments[i];
+      if (!src) continue;
+      for (var k in src) {
+        if (Object.prototype.hasOwnProperty.call(src, k) && src[k] !== undefined) {
+          target[k] = src[k];
+        }
+      }
+    }
+    return target;
+  }
+
+  function safeUrl(url) {
+    if (!url) return '';
+    return String(url).replace(/^http:\/\//, 'https://').replace(/\{size\}/g, '480');
+  }
+
+  function httpsImage(url) {
+    var text = asText(url);
+    if (!text) return null;
+    var clean = safeUrl(text);
+    return /^https?:\/\//.test(clean) ? clean : null;
+  }
+
+  function md5Hex(text) {
+    return host.crypto.md5(String(text), 'hex');
+  }
+
+  function sortedParams(params) {
+    var keys = Object.keys(params).sort();
+    var out = '';
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      var value = params[key];
+      var text;
+      if (value === null || value === undefined) {
+        text = 'null';
+      } else if (typeof value === 'object') {
+        text = JSON.stringify(value);
+      } else {
+        text = String(value);
+      }
+      out += key + '=' + text;
+    }
+    return out;
+  }
+
+  async function signSorted(salt, params, body) {
+    return await md5Hex(salt + sortedParams(params) + (body || '') + salt);
+  }
+
+  async function androidSign(params, salt) {
+    return await md5Hex(salt + sortedParams(params) + salt);
+  }
+
+  function validHash(raw) {
+    if (typeof raw !== 'string') return null;
+    var value = raw.trim();
+    if (value.length < 16 || value.replace(/0/g, '') === '') return null;
+    return value.toLowerCase();
+  }
+
+  function stripExt(text) {
+    return String(text || '').replace(/\.(mp3|flac|m4a|aac|wav|ape|ogg)$/i, '').trim();
+  }
+
+  function splitTitle(raw, singer) {
+    var text = String(raw || '').trim();
+    var parts = text.split(/\s+[-–—]\s+/);
+    if (parts.length < 2) return [text, ''];
+    var left = parts[0].trim();
+    var right = parts.slice(1).join(' - ').trim();
+    var name = String(singer || '').trim();
+    if (!name) return [right, left];
+    var singers = name.split(/[、/ ,&]/).map(function (e) { return e.trim(); }).filter(function (e) { return !!e; });
+    function contains(list, target) {
+      for (var i = 0; i < list.length; i++) {
+        if (target === list[i] || target.indexOf(list[i]) >= 0) return true;
+      }
+      return false;
+    }
+    var leftIsSinger = contains(singers, left);
+    var rightIsSinger = contains(singers, right);
+    if (leftIsSinger && !rightIsSinger) return [right, left];
+    if (rightIsSinger && !leftIsSinger) return [left, right];
+    return [right, left];
+  }
+
+  function durationToMs(value) {
+    var n = asNum(value);
+    if (n <= 0) return null;
+    return n > 10000 ? Math.round(n) : Math.round(n * 1000);
+  }
+
+  function isUnsupportedOgg(ext, url) {
+    var clean = asText(ext).toLowerCase();
+    if (clean === 'ogg' || clean === 'opus') return true;
+    var lower = String(url || '').toLowerCase();
+    var path = lower.split('?')[0];
+    return /\.ogg$/.test(path) || /\.opus$/.test(path);
+  }
+
+  function firstUrl(raw) {
+    if (Array.isArray(raw) && raw.length) {
+      return typeof raw[0] === 'string' ? raw[0] : null;
+    }
+    if (typeof raw === 'string') return raw;
+    return null;
+  }
+
+  async function requestJson(url, opts, what) {
+    var res;
+    try {
+      res = await host.net.fetch(url, opts);
+    } catch (e) {
+      throw new Error(what + '：' + (e && e.message ? e.message : String(e)));
+    }
+    if (!res.ok) throw new Error(what + '失败（HTTP ' + res.status + '）');
+    try {
+      return await res.json();
+    } catch (e) {
+      throw new Error(what + '返回格式异常');
+    }
+  }
+
+  async function tryJson(url, opts) {
+    try {
+      return await requestJson(url, opts, '请求');
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function isDeadResponse(body) {
+    if (!body || typeof body !== 'object') return false;
+    var parts = [body.status, body.error, body.errmsg, body.errcode, body.error_code].map(function (v) {
+      return String(v == null ? '' : v);
+    }).join(' ');
+    return /\b2001[78]\b|\b35005\b|token invalid|登录信息失效|登录已失效|请重新登录/i.test(parts);
+  }
+
+  // ---------- 设备身份 ----------
+
+  async function randomDeviceString(length) {
+    var bytes = await host.crypto.randomBytes(length);
+    var out = '';
+    for (var i = 0; i < length; i++) {
+      out += ALPHABET[bytes[i] % ALPHABET.length];
+    }
+    return out;
+  }
+
+  function saveDevice(next) {
+    deviceCache = next;
+    try {
+      host.storage.set('device.v1', next);
+    } catch (e) {}
+  }
+
+  async function loadDevice() {
+    if (deviceCache) return deviceCache;
+    var raw = host.storage.get('device.v1');
+    if (raw && typeof raw === 'object' && raw.dfid && raw.mid) {
+      deviceCache = { dfid: String(raw.dfid), mid: String(raw.mid), registered: raw.registered === true };
+      return deviceCache;
+    }
+    var dfid = await randomDeviceString(24);
+    var mid = await randomDeviceString(32);
+    var fresh = { dfid: dfid, mid: mid, registered: false };
+    saveDevice(fresh);
+    return fresh;
+  }
+
+  // ---------- 登录会话 ----------
+
+  async function ensureSession() {
+    if (sessionCache) return sessionCache;
+    try {
+      var raw = await host.secrets.get('session');
+      if (raw) {
+        var parsed = JSON.parse(raw);
+        if (parsed && parsed.token && parsed.userid) {
+          sessionCache = parsed;
+        }
+      }
+    } catch (e) {}
+    return sessionCache;
+  }
+
+  async function requireSession() {
+    var s = await ensureSession();
+    if (!s || !s.token || !s.userid) throw new Error('还没登录酷狗账号');
+    return s;
+  }
+
+  function restorableSession(credentials) {
+    var c = credentials && typeof credentials === 'object' ? credentials : {};
+    // 兼容旧会话：有的版本把 {token,userid} 放在 session 字段里。
+    if ((!c.token || !c.userid) && c.session && typeof c.session === 'object') {
+      c = extend({}, c.session, c);
+    }
+    var token = asText(c.token);
+    var userid = asText(c.userid != null ? c.userid : c.userId);
+    if (!token || !userid) throw new Error('酷狗会话缺少 token 或 userid');
+    return { raw: c, token: token, userid: userid };
+  }
+
+  async function restoreSession(credentials) {
+    var parsed = restorableSession(credentials);
+    var c = parsed.raw;
+    if (asText(c.dfid) && asText(c.mid)) {
+      saveDevice({
+        dfid: asText(c.dfid),
+        mid: asText(c.mid),
+        registered: c.registered === true || c.registered === 'true'
+      });
+    }
+    sessionCache = {
+      token: parsed.token,
+      userid: parsed.userid,
+      nickname: asText(c.nickname),
+      avatar: asText(c.avatar || c.avatarUrl),
+      vipType: c.vipType != null ? c.vipType : null,
+      membershipLabel: asText(c.membershipLabel),
+      isMember: c.isMember === true,
+      expireAtMs: typeof c.expireAtMs === 'number' ? c.expireAtMs : null
+    };
+    await host.secrets.set('session', JSON.stringify(sessionCache));
+    var out = { userId: parsed.userid };
+    if (sessionCache.nickname) out.nickname = sessionCache.nickname;
+    if (sessionCache.avatar) out.avatarUrl = sessionCache.avatar;
+    if (sessionCache.vipType != null) out.vipType = String(sessionCache.vipType);
+    if (sessionCache.membershipLabel) out.membershipLabel = sessionCache.membershipLabel;
+    if (typeof c.isMember === 'boolean') out.isMember = c.isMember;
+    if (sessionCache.expireAtMs != null) out.expireAtMs = sessionCache.expireAtMs;
+    return out;
+  }
+
+  async function logout() {
+    sessionCache = null;
+    try {
+      await host.secrets.remove('session');
+    } catch (e) {}
+    try {
+      host.storage.remove('playauth.v1');
+    } catch (e) {}
+  }
+
+  // ---------- 签名请求 ----------
+
+  async function baseParams(dev) {
+    return {
+      dfid: dev.dfid,
+      mid: dev.mid,
+      uuid: '-',
+      appid: APP_ID,
+      clientver: CLIENT_VER,
+      clienttime: unixNow()
+    };
+  }
+
+  async function postSigned(url, body, opts) {
+    opts = opts || {};
+    var dev = await loadDevice();
+    var query = extend({}, await baseParams(dev), opts.params || {});
+    if (opts.appid != null) query.appid = opts.appid;
+    if (opts.clientver != null) query.clientver = opts.clientver;
+    var bodyText = JSON.stringify(body);
+    query.signature = await signSorted(opts.salt || ANDROID_SALT, query, bodyText);
+    var headers = extend({ 'User-Agent': opts.ua || UA_ANDROID }, opts.headers || {});
+    return await requestJson(url, {
+      method: 'POST',
+      query: query,
+      body: bodyText,
+      headers: headers,
+      timeout: opts.timeout || 15000
+    }, opts.what || '酷狗接口');
+  }
+
+  async function getSigned(url, params, headers, ua, timeout, what) {
+    var query = extend({}, params);
+    query.signature = await signSorted(ANDROID_SALT, query);
+    return await requestJson(url, {
+      query: query,
+      headers: extend({ 'User-Agent': ua || UA_ANDROID }, headers || {}),
+      timeout: timeout || 12000
+    }, what || '酷狗接口');
+  }
+
+  function authHeaders(dev, clienttime, session) {
+    var headers = {
+      'User-Agent': UA_PLAY,
+      dfid: dev.dfid,
+      mid: dev.mid,
+      clienttime: String(clienttime),
+      'kg-rc': '1',
+      'kg-thash': '5d816a0',
+      'kg-rec': '1',
+      'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F'
+    };
+    if (session) {
+      headers.Cookie = 'token=' + session.token + '; userid=' + session.userid +
+        '; dfid=' + dev.dfid + '; KUGOU_API_MID=' + dev.mid;
+    }
+    return headers;
+  }
+
+  // ---------- 设备注册 ----------
+
+  async function ensureDeviceRegistered(session) {
+    var current = await loadDevice();
+    if (current.registered) return current;
+    var body = {
+      availableRamSize: 4983533568, availableRomSize: 48114719, availableSDSize: 48114717,
+      basebandVer: '', batteryLevel: 100, batteryStatus: 3, brand: 'Redmi',
+      buildSerial: 'unknown', device: 'marble', imei: current.mid, imsi: '',
+      manufacturer: 'Xiaomi', uuid: current.mid,
+      accelerometer: false, accelerometerValue: '', gravity: false, gravityValue: '',
+      gyroscope: false, gyroscopeValue: '', light: false, lightValue: '',
+      magnetic: false, magneticValue: '', orientation: false, orientationValue: '',
+      pressure: false, pressureValue: '', step_counter: false, step_counterValue: '',
+      temperature: false, temperatureValue: ''
+    };
+    var pool = 'abcdefghijklmnopqrstuvwxyz0123456789';
+    var rnd = await host.crypto.randomBytes(6);
+    var sessionKey = '';
+    for (var i = 0; i < 6; i++) sessionKey += pool[rnd[i] % pool.length];
+    var digest = await md5Hex(sessionKey);
+    var keyHex = digest.substring(0, 16);
+    var ivHex = digest.substring(16, 32);
+    var cipherHex = await host.crypto.aes.encrypt(JSON.stringify(body), keyHex, {
+      mode: 'cbc', iv: ivHex, padding: true, output: 'hex'
+    });
+    var cipherBytes = await host.codec.hex.decode(cipherHex);
+    var payload = await host.codec.base64.encode(cipherBytes);
+    var p = await host.crypto.rsa.encrypt(JSON.stringify({
+      aes: sessionKey, uid: asInt(session.userid), token: session.token
+    }), RSA_LITE_MODULUS, { padding: 'pkcs1', output: 'hex' });
+    p = String(p || '').toUpperCase();
+    var query = {
+      dfid: current.dfid, mid: current.mid, uuid: '-', appid: APP_ID,
+      clientver: CLIENT_VER, clienttime: unixNow(), part: 1, platid: 1, p: p
+    };
+    query.signature = await md5Hex(ANDROID_SALT + sortedParams(query) + payload + ANDROID_SALT);
+    var res = await host.net.fetch(REGISTER_DEV, {
+      method: 'POST', query: query, body: payload,
+      headers: {
+        'User-Agent': UA_ANDROID,
+        'Content-Type': 'application/octet-stream',
+        'Cookie': 'token=' + session.token + '; userid=' + session.userid
+      },
+      timeout: 12000
+    });
+    if (!res.ok) throw new Error('设备注册失败 HTTP ' + res.status);
+    var bytes = await res.bytes();
+    if (!bytes || !bytes.length) throw new Error('设备注册没返回内容');
+    var hex = await host.codec.hex.encode(bytes);
+    var plain = await host.crypto.aes.decrypt({ hex: hex }, keyHex, {
+      mode: 'cbc', iv: ivHex, padding: true, output: 'utf8'
+    });
+    var json = JSON.parse(plain);
+    var data = json && json.data;
+    var dfid = data && typeof data === 'object' ? asText(data.dfid) : '';
+    if (!json || json.status !== 1 || !dfid) {
+      throw new Error(json && asText(json.error) ? asText(json.error) : '设备注册没通过');
+    }
+    var next = { dfid: dfid, mid: current.mid, registered: true };
+    saveDevice(next);
+    return next;
+  }
+
+  // ---------- 搜索 ----------
+
+  async function searchSongs(keyword, page, pageSize) {
+    var dev = await loadDevice();
+    var p = page && page > 0 ? page : 1;
+    var size = pageSize && pageSize > 0 ? pageSize : 20;
+    var params = {
+      keyword: String(keyword || ''), page: p, pagesize: size,
+      platform: 'AndroidFilter', iscorrection: 1, privilegefilter: 0,
+      area_code: 1, dopicfull: 1, clientver: 201,
+      dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID, clienttime: unixNow()
+    };
+    params.signature = await signSorted(ANDROID_SALT, params);
+    var body = await requestJson(SEARCH, {
+      query: params, headers: { 'User-Agent': UA_PLAY }, timeout: 12000
+    }, '酷狗搜索');
+    if (!body || body.status !== 1 || !body.data) {
+      throw new Error('酷狗搜索失败（' + (body && body.error_code != null ? body.error_code : '未知错误') + '）');
+    }
+    var lists = body.data.lists;
+    var items = [];
+    if (Array.isArray(lists)) {
+      for (var i = 0; i < lists.length; i++) {
+        var track = trackFromSearchItem(lists[i]);
+        if (track) items.push(track);
+      }
+    }
+    var totalRaw = body.data.total;
+    var total = typeof totalRaw === 'number' ? totalRaw : items.length;
+    return {
+      items: items,
+      total: total,
+      hasMore: items.length > 0 && ((p - 1) * size + items.length) < total
+    };
+  }
+
+  function trackFromSearchItem(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var hash = raw.FileHash;
+    if (typeof hash !== 'string' || !hash) return null;
+    var albumAudio = firstPositiveInt([raw.MixSongID, raw.MixSongId, raw.mixsongid, raw.ID, raw.AlbumAudioID, raw.Audioid]);
+    var duration = raw.Duration;
+    var payType = asInt(raw.PayType);
+    var hq = validHash(raw.HQFileHash);
+    var sq = validHash(raw.SQFileHash);
+    var data = {};
+    if (albumAudio) data.cloudAudioId = albumAudio;
+    if (hq) data.kugouHqHash = hq;
+    if (sq) data.kugouSqHash = sq;
+    var song = {
+      id: hash,
+      title: asText(raw.SongName) || asText(raw.FileName) || '未知曲目',
+      artists: [{ name: asText(raw.SingerName) || '未知歌手' }],
+      quality: sq ? 'flac' : (hq ? '320k' : '128k'),
+      vip: payType === 3,
+      data: data
+    };
+    if (asText(raw.AlbumName)) song.album = { name: asText(raw.AlbumName) };
+    var cover = httpsImage(raw.Image);
+    if (cover) song.coverUrl = cover;
+    if (typeof duration === 'number' && duration > 0) song.durationMs = Math.round(duration * 1000);
+    return song;
+  }
+
+  // ---------- 通用行 / 推荐行 → Song DTO ----------
+
+  function scanImage(node, depth) {
+    if (node === null || node === undefined || depth > 3) return null;
+    if (typeof node === 'string') {
+      return /^https?:\/\/.*\.(jpg|jpeg|png|webp)(\?|$)/i.test(node) ? safeUrl(node) : null;
+    }
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) {
+        var hit = scanImage(node[i], depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (typeof node === 'object') {
+      for (var key in node) {
+        if (!Object.prototype.hasOwnProperty.call(node, key)) continue;
+        if (/img|cover|pic|image/i.test(key)) {
+          var found = scanImage(node[key], depth + 1);
+          if (found) return found;
+        }
+      }
+    }
+    return null;
+  }
+
+  function pickAltHash(raw, audio, keys) {
+    var sources = [raw, audio || {}];
+    for (var s = 0; s < sources.length; s++) {
+      for (var i = 0; i < keys.length; i++) {
+        var value = asText(sources[s][keys[i]]);
+        if (value.length >= 16 && value.replace(/0/g, '') !== '') return value.toLowerCase();
+      }
+    }
+    return null;
+  }
+
+  function songFromRow(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var audio = raw.audio_info && typeof raw.audio_info === 'object' ? raw.audio_info : {};
+    var hash = asText(raw.hash != null ? raw.hash : audio.hash);
+    if (!hash) hash = asText(raw.FileHash != null ? raw.FileHash : raw.file_hash);
+    if (!hash) return null;
+    hash = hash.toLowerCase();
+    var fileid = asText(raw.fileid != null ? raw.fileid : raw.file_id);
+    var explicitSinger = firstText([raw.singername, raw.singer_name, raw.singer, raw.author_name, raw.artist, audio.singername]);
+    var singerInfo = '';
+    if (Array.isArray(raw.singerinfo)) {
+      var names = [];
+      for (var i = 0; i < raw.singerinfo.length; i++) {
+        var item = raw.singerinfo[i];
+        if (!item || typeof item !== 'object') continue;
+        var n = asText(item.name) || asText(item.singername);
+        if (n) names.push(n);
+      }
+      singerInfo = names.join('、');
+    }
+    var filename = asText(raw.filename != null ? raw.filename : audio.filename);
+    var plainName = firstText([raw.songname, raw.name, raw.song_name, raw.audio_name, audio.songname]);
+    var parsed = splitTitle(stripExt(plainName || filename), explicitSinger);
+    var hasDash = /\s+[-–—]\s+/.test(plainName);
+    var title = plainName && !hasDash ? stripExt(plainName) : parsed[0];
+    var artist = explicitSinger || singerInfo || parsed[1];
+    if (!title) title = stripExt(filename) || '未知曲目';
+    if (!artist) artist = '未知歌手';
+    var albumInfo = raw.album_info && typeof raw.album_info === 'object' ? raw.album_info : {};
+    var trans = raw.trans_param && typeof raw.trans_param === 'object' ? raw.trans_param : {};
+    var tracker = raw.tracker_info && typeof raw.tracker_info === 'object' ? raw.tracker_info : {};
+    var cover = httpsImage(firstText([
+      raw.sizable_cover, raw.album_sizable_cover, raw.img, raw.cover, raw.album_img, raw.Image,
+      trans.union_cover, trans.album_image
+    ])) || scanImage(raw.cover, 0) || scanImage(trans.union_cover, 0) ||
+      scanImage(trans.album_image, 0) || scanImage(albumInfo.image, 0) || scanImage(raw, 0);
+    var dms = durationToMs(firstText([raw.duration, raw.timelen, audio.duration]));
+    var addedAt = asInt(firstText([raw.collecttime, raw.collect_time, raw.addtime]));
+    if (addedAt > 100000000000) addedAt = Math.floor(addedAt / 1000);
+    var payType = asInt(firstText([raw.pay_type, raw.paytype, raw.PayType]));
+    var trackerAuth = asText(tracker.auth);
+    var trackerOpen = asInt(tracker.open_time);
+    var trackerModule = asInt(tracker.module_id);
+    var data = {};
+    var cloudAudioId = firstPositiveInt([raw.mixsongid, raw.album_audio_id, raw.audio_id, raw.EMixSongID, audio.album_audio_id, raw.audio_info ? null : undefined]);
+    if (cloudAudioId) data.cloudAudioId = cloudAudioId;
+    if (fileid) data.cloudFileid = fileid;
+    if (trackerAuth && trackerOpen > 0) {
+      data.kugouAuthTicket = { auth: trackerAuth, openTime: trackerOpen, moduleId: trackerModule > 0 ? trackerModule : 51 };
+    }
+    var hq = pickAltHash(raw, audio, ['hash_320', 'hash320', 'hqhash', 'hq_hash', 'HQFileHash', 'hqfilehash']);
+    var sq = pickAltHash(raw, audio, ['hash_flac', 'hashflac', 'sqhash', 'sq_hash', 'SQFileHash', 'sqfilehash']);
+    if (hq) data.kugouHqHash = hq;
+    if (sq) data.kugouSqHash = sq;
+    if (addedAt > 0) data.addedAt = addedAt;
+    var song = {
+      id: hash,
+      title: title,
+      artists: [{ name: artist }],
+      vip: asInt(raw.privilege) === 10 || payType > 0 || payType === 3,
+      data: data
+    };
+    var album = firstText([raw.album_name, raw.albumname, raw.AlbumName, albumInfo.album_name]);
+    if (album) song.album = { name: album };
+    if (cover) song.coverUrl = cover;
+    if (dms) song.durationMs = dms;
+    var quality = sq ? 'flac' : (hq ? '320k' : (data.cloudFileid ? '128k' : undefined));
+    if (quality) song.quality = quality;
+    return song;
+  }
+
+  function firstRowArray(data) {
+    if (!data || typeof data !== 'object') return [];
+    var info = data.info;
+    var candidates = [
+      data.info, data.songs, data.list, data.song_list,
+      info && typeof info === 'object' && !Array.isArray(info) ? info.songs : null,
+      info && typeof info === 'object' && !Array.isArray(info) ? info.list : null
+    ];
+    for (var i = 0; i < candidates.length; i++) {
+      var item = candidates[i];
+      if (Array.isArray(item) && item.length && item[0] && typeof item[0] === 'object') {
+        return item.filter(function (e) { return e && typeof e === 'object'; });
+      }
+    }
+    return [];
+  }
+
+  function findSongArray(node, depth) {
+    if (!node || depth > 4) return [];
+    if (Array.isArray(node)) {
+      var rows = node.filter(function (e) { return e && typeof e === 'object' && !Array.isArray(e); });
+      if (!rows.length) return [];
+      var hasSong = false;
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].hash != null || rows[i].FileHash != null || rows[i].file_hash != null) {
+          hasSong = true;
+          break;
+        }
+      }
+      if (hasSong) return rows;
+      for (var j = 0; j < rows.length; j++) {
+        var hit = findSongArray(rows[j], depth + 1);
+        if (hit.length) return hit;
+      }
+      return [];
+    }
+    if (typeof node === 'object') {
+      for (var key in node) {
+        if (!Object.prototype.hasOwnProperty.call(node, key)) continue;
+        var found = findSongArray(node[key], depth + 1);
+        if (found.length) return found;
+      }
+    }
+    return [];
+  }
+
+  function songsFromJson(json) {
+    var rows = findSongArray(json, 0);
+    var out = [];
+    for (var i = 0; i < rows.length; i++) {
+      var song = songFromRow(rows[i]);
+      if (song) out.push(song);
+    }
+    return out;
+  }
+
+  function pageOf(items, total, hasMore) {
+    return { items: items, total: total == null ? items.length : total, hasMore: hasMore === true };
+  }
+
+  // ---------- 播放授权 / 取流 ----------
+
+  function readPlayAuth(userid) {
+    try {
+      var cached = host.storage.get('playauth.v1');
+      if (!cached || typeof cached !== 'object') return null;
+      if (String(cached.userid || '') !== String(userid)) return null;
+      var auth = asText(cached.auth);
+      return auth || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function writePlayAuth(userid, auth) {
+    try {
+      host.storage.set('playauth.v1', { userid: String(userid), auth: auth });
+    } catch (e) {}
+  }
+
+  function clearPlayAuth() {
+    try {
+      host.storage.remove('playauth.v1');
+    } catch (e) {}
+  }
+
+  async function userAuth(session, dev, moduleId) {
+    var cached = readPlayAuth(session.userid);
+    if (cached) return { value: cached, note: '本地已有', dead: false };
+    var profiles = [{ clientver: '11621', name: '概念版' }, { clientver: '11440', name: '概念版' }];
+    var last = '无返回';
+    var dead = false;
+    for (var i = 0; i < profiles.length; i++) {
+      var profile = profiles[i];
+      var clienttime = String(unixNow());
+      var params = {
+        dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: String(APP_ID),
+        clientver: profile.clientver, clienttime: clienttime,
+        token: session.token, userid: session.userid, module_id: String(moduleId)
+      };
+      params.signature = await androidSign(params, ANDROID_SALT);
+      var res = await tryJson(GW + '/v1/user_verify', {
+        query: params,
+        headers: extend(authHeaders(dev, clienttime, session), { 'x-router': 'trackercdngz.kugou.com' }),
+        timeout: 10000
+      });
+      if (!res) {
+        last = profile.name + ' 请求失败';
+        continue;
+      }
+      if (isDeadResponse(res)) dead = true;
+      if (typeof res === 'object') {
+        var auth = res.data && typeof res.data === 'object' ? asText(res.data.auth) : '';
+        if (auth) {
+          writePlayAuth(session.userid, auth);
+          return { value: auth, note: profile.name + ' 已拿到', dead: dead };
+        }
+        last = profile.name + ' status=' + (res.status != null ? res.status : '-') + ' ' + asText(res.error || res.errmsg);
+      } else {
+        last = profile.name + ' 返回格式异常';
+      }
+    }
+    return { value: null, note: last, dead: dead };
+  }
+
+  async function authorizeSong(session, dev, loginAuth, hash, albumAudioId, moduleId) {
+    var profiles = [{ clientver: '11621', name: '概念版' }, { clientver: '11440', name: '概念版' }];
+    var last = '无票据';
+    var dead = false;
+    for (var i = 0; i < profiles.length; i++) {
+      var profile = profiles[i];
+      var clienttime = String(unixNow());
+      var params = {
+        dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: String(APP_ID),
+        clientver: profile.clientver, clienttime: clienttime,
+        token: session.token, userid: session.userid, authorization: loginAuth,
+        module_id: String(moduleId),
+        album_audio_id: String(albumAudioId > 0 ? albumAudioId : 0),
+        hash: hash.toLowerCase()
+      };
+      params.signature = await androidSign(params, ANDROID_SALT);
+      var res = await tryJson(GW + '/v1/authorization', {
+        query: params,
+        headers: extend(authHeaders(dev, clienttime, session), { 'x-router': 'trackercdngz.kugou.com' }),
+        timeout: 10000
+      });
+      if (!res) {
+        last = profile.name + ' 请求失败';
+        continue;
+      }
+      if (isDeadResponse(res)) dead = true;
+      if (typeof res === 'object') {
+        var data = res.data && typeof res.data === 'object' ? res.data : {};
+        var auth = asText(data.auth);
+        var openTime = asInt(data.open_time);
+        if (auth && openTime > 0) {
+          return { value: { auth: auth, openTime: openTime, moduleId: moduleId }, note: profile.name + ' 拿到播放票据', dead: dead };
+        }
+        last = profile.name + ' status=' + (res.status != null ? res.status : '-') + ' ' + asText(res.error || res.errmsg || res.errcode);
+      } else {
+        last = profile.name + ' 返回格式异常';
+      }
+    }
+    return { value: null, note: last, dead: dead };
+  }
+
+  async function playAuthSongTicket(session, dev, hash, albumAudioId, moduleId) {
+    var first = await userAuth(session, dev, moduleId);
+    var dead = first.dead;
+    if (!first.value) return { value: null, note: first.note, dead: dead };
+    var fromCache = first.note === '本地已有';
+    var attempt = await authorizeSong(session, dev, first.value, hash, albumAudioId, moduleId);
+    dead = dead || attempt.dead;
+    if (attempt.value) return attempt;
+    if (fromCache) {
+      clearPlayAuth();
+      var fresh = await userAuth(session, dev, moduleId);
+      dead = dead || fresh.dead;
+      if (fresh.value) {
+        attempt = await authorizeSong(session, dev, fresh.value, hash, albumAudioId, moduleId);
+        dead = dead || attempt.dead;
+        if (attempt.value) {
+          return { value: attempt.value, note: attempt.note + '（缓存票据已换新）', dead: dead };
+        }
+      }
+    }
+    return { value: null, note: attempt.note, dead: dead };
+  }
+
+  function qualityLadder(pref) {
+    if (pref === 'lossless') return ['flac', '320', '128'];
+    if (pref === 'high') return ['320', '128'];
+    return ['128'];
+  }
+
+  function normalizePref(pref) {
+    var p = String(pref || '').toLowerCase();
+    if (p === 'standard' || p === 'high' || p === 'lossless') return p;
+    return 'lossless';
+  }
+
+  function qualityTokenRank(token) {
+    if (token === 'flac' || token === 'high' || token === 'super') return 3;
+    if (token === '320') return 2;
+    return 1;
+  }
+
+  function qualityRankForBitrate(bitrate) {
+    var kbps = Math.floor(asNum(bitrate) / 1000);
+    if (kbps >= 700) return 3;
+    if (kbps >= 192) return 2;
+    if (kbps > 0) return 1;
+    return 0;
+  }
+
+  function playUrlRank(result) {
+    if (!result) return 0;
+    var clean = asText(result.format).toLowerCase();
+    if (clean === 'flac' || clean === 'ape' || clean === 'wav') return 3;
+    var byBitrate = qualityRankForBitrate(result.bitrate);
+    if (byBitrate > 0) return byBitrate;
+    if (clean === 'mp3' || clean === 'm4a' || clean === 'aac') return 1;
+    return 0;
+  }
+
+  function meetsQuality(result, pref) {
+    var expected = pref === 'lossless' ? 3 : (pref === 'high' ? 2 : 1);
+    return playUrlRank(result) >= expected;
+  }
+
+  function hashForQuality(song, quality) {
+    var data = song && song.data && typeof song.data === 'object' ? song.data : {};
+    var base = asText(song.id).toLowerCase();
+    if (quality === 'flac' && asText(data.kugouSqHash)) return asText(data.kugouSqHash).toLowerCase();
+    if (quality === '320' && asText(data.kugouHqHash)) return asText(data.kugouHqHash).toLowerCase();
+    return base;
+  }
+
+  function resultFromBody(body, whatTrace) {
+    if (!body || typeof body !== 'object') return null;
+    var link = firstUrl(body.url) || firstUrl(body.backupUrl) || firstUrl(body.backup_url);
+    if (!link) return null;
+    if (isUnsupportedOgg(body.extName, link)) return null;
+    var out = {
+      url: link,
+      format: asText(body.extName) || 'mp3',
+      headers: { 'User-Agent': UA_PLAY }
+    };
+    if (typeof body.bitRate === 'number' && body.bitRate > 0) out.bitrate = Math.trunc(body.bitRate);
+    if (whatTrace) out._trace = whatTrace;
+    return out;
+  }
+
+  async function resolveByTracker(song, dev, hash, session, trace) {
+    var params = {
+      cmd: '25', pid: '3', behavior: 'play', hash: hash,
+      key: await md5Hex(hash + 'kgcloudv2'),
+      appid: String(APP_ID), mid: dev.mid, clientver: String(CLIENT_VER),
+      version: '8990', album_audio_id: String(asInt(song.data && song.data.cloudAudioId))
+    };
+    if (session) {
+      params.userid = session.userid;
+      params.token = session.token;
+      params.vip = '1';
+    }
+    var body = await tryJson(TRACKER, {
+      query: params, headers: { 'User-Agent': UA_PLAY }, timeout: 10000
+    });
+    if (!body || typeof body !== 'object') return null;
+    var link = firstUrl(body.url) || firstUrl(body.backupUrl) || firstUrl(body.backup_url);
+    if (!link || !link.length) {
+      trace.push('trackercdn v2' + (session ? '+token' : '') + ': ' + (body.error || body.status || '无直链'));
+      return null;
+    }
+    if (isUnsupportedOgg(body.extName, link)) {
+      trace.push('trackercdn v2' + (session ? '+token' : '') + ': 服务端返回了不兼容的 OGG 流');
+      return null;
+    }
+    trace.push('trackercdn v2' + (session ? '+token' : '') + ': 成功');
+    return resultFromBody(body);
+  }
+
+  async function resolveByAuthTicket(song, hash, session, pref, trace) {
+    try {
+      await ensureDeviceRegistered(session);
+      trace.push('设备注册: dfid 已登记');
+    } catch (e) {
+      trace.push('设备注册: ' + (e && e.message ? e.message : String(e)));
+    }
+    var dev = await loadDevice();
+    var data = song.data && typeof song.data === 'object' ? song.data : {};
+    var presetRaw = data.kugouAuthTicket;
+    var preset = null;
+    if (presetRaw && typeof presetRaw === 'object' && asText(presetRaw.auth) && asInt(presetRaw.openTime) > 0) {
+      preset = {
+        auth: asText(presetRaw.auth),
+        openTime: asInt(presetRaw.openTime),
+        moduleId: asInt(presetRaw.moduleId) > 0 ? asInt(presetRaw.moduleId) : 51
+      };
+    }
+    var ticketCache = {};
+    var ticketNotes = {};
+    var dead = false;
+    var albumAudioId = asInt(data.cloudAudioId);
+
+    async function ticketFor(targetHash) {
+      if (Object.prototype.hasOwnProperty.call(ticketCache, targetHash)) return ticketCache[targetHash];
+      if (preset && targetHash === hash) {
+        ticketCache[targetHash] = preset;
+        return preset;
+      }
+      var outcome = await playAuthSongTicket(session, dev, targetHash, albumAudioId, 51);
+      if (outcome.dead) dead = true;
+      ticketNotes[targetHash] = outcome.note;
+      ticketCache[targetHash] = outcome.value;
+      return outcome.value;
+    }
+
+    var fmProfile = { appid: '3116', clientver: '11621', version: '11621', pid: '411', page: '967177915', ppage: '356753938,823673182,967485191' };
+    var stdProfile = { appid: '3116', clientver: '11561', version: '11430', pid: '411', page: '967177915', ppage: '356753938,823673182,967485191' };
+    var suffix = preset ? '（FM票据）' : '';
+    var lastNote = '无地址';
+    var best = null;
+    var ladder = qualityLadder(pref);
+
+    for (var q = 0; q < ladder.length; q++) {
+      var quality = ladder[q];
+      if (best && qualityTokenRank(quality) <= playUrlRank(best)) break;
+      var targetHash = hashForQuality(song, quality);
+      var ticket = await ticketFor(targetHash);
+      if (!ticket) {
+        if (ticketNotes[targetHash]) {
+          lastNote = ticketNotes[targetHash];
+          trace.push('歌曲授权: ' + ticketNotes[targetHash]);
+          delete ticketNotes[targetHash];
+        }
+        continue;
+      }
+      if (ticketNotes[targetHash]) {
+        trace.push('歌曲授权: ' + ticketNotes[targetHash]);
+        delete ticketNotes[targetHash];
+      }
+      var profiles = ticket.moduleId === 52 ? [fmProfile, stdProfile] : [stdProfile];
+      // 原实现只请求一个身份（module 52 用概念版 11621，否则标准 11430）。
+      if (ticket.moduleId === 52) {
+        profiles = [fmProfile];
+      } else {
+        profiles = [stdProfile];
+      }
+      for (var pi = 0; pi < profiles.length; pi++) {
+        var profile = profiles[pi];
+        var clienttime = String(unixNow());
+        var params = {
+          dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: profile.appid,
+          clientver: profile.clientver, clienttime: clienttime,
+          token: session.token, userid: session.userid,
+          album_id: '0', album_audio_id: String(albumAudioId),
+          area_code: '1', behavior: 'play', pid: profile.pid, cmd: '26',
+          pidversion: '3001', cdnBackup: '1', module: '',
+          module_id: String(ticket.moduleId), hash: targetHash,
+          auth: ticket.auth, open_time: String(ticket.openTime),
+          need_m: '0', ptype: '0', mtype: '0', ssa_flag: 'is_fromtrack',
+          version: profile.version, page_id: profile.page, ppage_id: profile.ppage,
+          quality: quality
+        };
+        params.key = await md5Hex(targetHash + TRACKER_KEY_SALT + profile.appid + dev.mid + session.userid);
+        params.signature = await androidSign(params, ANDROID_SALT);
+        var body = await tryJson(GW + '/tracker/v5/url', {
+          query: params, headers: authHeaders(dev, clienttime), timeout: 12000
+        });
+        if (body && typeof body === 'object' && isDeadResponse(body)) dead = true;
+        if (body && typeof body === 'object') {
+          var link = firstUrl(body.url) || firstUrl(body.backupUrl) || firstUrl(body.backup_url);
+          if (link && link.length) {
+            if (isUnsupportedOgg(body.extName, link)) {
+              lastNote = '服务端返回了不兼容的 OGG 流';
+              continue;
+            }
+            var candidate = resultFromBody(body);
+            if (meetsQuality(candidate, pref)) {
+              trace.push('授权取流' + suffix + ': 成功');
+              return candidate;
+            }
+            if (!best || playUrlRank(candidate) > playUrlRank(best)) best = candidate;
+            if (playUrlRank(candidate) >= qualityTokenRank(quality)) break;
+            continue;
+          }
+          lastNote = asText(body.error || body.errmsg || body.errcode) || ('status=' + (body.status != null ? body.status : '-'));
+        } else {
+          lastNote = '请求失败';
+        }
+      }
+    }
+    if (best) {
+      trace.push('授权取流' + suffix + ': 成功');
+      return best;
+    }
+    trace.push('授权取流' + suffix + ': ' + lastNote);
+    return null;
+  }
+
+  async function resolveByV5Url(song, dev, hash, session, pref, trace) {
+    var appid = '3116';
+    var clientver = '11430';
+    var best = null;
+    var lastNote = '无地址';
+    var ladder = qualityLadder(pref);
+    var albumAudioId = asInt(song && song.data && song.data.cloudAudioId);
+    for (var q = 0; q < ladder.length; q++) {
+      var quality = ladder[q];
+      if (best && qualityTokenRank(quality) <= playUrlRank(best)) break;
+      var targetHash = hashForQuality(song, quality);
+      var clienttime = String(unixNow());
+      var params = {
+        album_id: '0', album_audio_id: String(albumAudioId), appid: appid,
+        area_code: '1', behavior: 'play', cdnBackup: '1', clienttime: clienttime,
+        clientver: clientver, cmd: '26', dfid: dev.dfid, hash: targetHash,
+        IsFreePart: '0', mid: dev.mid, module: '', page_id: '967177915',
+        pid: '411', pidversion: '3001', ppage_id: '356753938,823673182,967485191',
+        quality: quality, ssa_flag: 'is_fromtrack', token: session.token,
+        userid: session.userid, uuid: '-', version: '11430'
+      };
+      params.key = await md5Hex(targetHash + TRACKER_KEY_SALT + appid + dev.mid + session.userid);
+      params.signature = await androidSign(params, ANDROID_SALT);
+      var body = await tryJson(GW + '/v5/url', {
+        query: params,
+        headers: extend({ 'User-Agent': UA_PLAY, 'x-router': 'trackercdn.kugou.com' }, authHeaders(dev, clienttime, null)),
+        timeout: 10000
+      });
+      if (!body || typeof body !== 'object') continue;
+      if (isDeadResponse(body)) {
+        lastNote = '登录已失效';
+        continue;
+      }
+      var link = firstUrl(body.url) || firstUrl(body.backupUrl) || firstUrl(body.backup_url);
+      if (!link || !link.length) {
+        lastNote = asText(body.error || body.errmsg || body.errcode) || '无地址';
+        continue;
+      }
+      if (isUnsupportedOgg(body.extName, link)) {
+        lastNote = '服务端返回了不兼容的 OGG 流';
+        continue;
+      }
+      var candidate = resultFromBody(body);
+      if (meetsQuality(candidate, pref)) {
+        trace.push('v5/url+token: 成功');
+        return candidate;
+      }
+      if (!best || playUrlRank(candidate) > playUrlRank(best)) best = candidate;
+    }
+    if (best) {
+      trace.push('v5/url+token: 成功');
+      return best;
+    }
+    trace.push('v5/url+token: ' + lastNote);
+    return null;
+  }
+
+  async function resolveBySongInfo(song, hash, trace) {
+    var body = await tryJson(SONG_INFO, {
+      query: { cmd: 'playInfo', hash: hash, _: Date.now() },
+      headers: { 'User-Agent': UA_PLAY }, timeout: 10000
+    });
+    if (!body || typeof body !== 'object') return null;
+    var link = body.url;
+    if (typeof link !== 'string' || !link.length) {
+      trace.push('getSongInfo: ' + (body.error || ('errcode=' + (body.errcode != null ? body.errcode : '-'))));
+      return null;
+    }
+    trace.push('getSongInfo: 成功');
+    var out = {
+      url: link,
+      format: asText(body.extName) || 'mp3',
+      headers: { 'User-Agent': UA_PLAY }
+    };
+    if (typeof body.bitRate === 'number' && body.bitRate > 0) out.bitrate = Math.trunc(body.bitRate);
+    return out;
+  }
+
+  async function tryWithCredentials(song, hash, session, pref, trace) {
+    var dev = await loadDevice();
+    if (pref !== 'standard') return await tryWithQuality(song, hash, session, pref, dev, trace);
+    if (!song.vip) {
+      try {
+        var hit = await resolveByTracker(song, dev, hash, session, trace);
+        if (hit) return hit;
+      } catch (e) {
+        trace.push('trackercdn v2+token: ' + (e && e.message ? e.message : String(e)));
+      }
+    }
+    try {
+      hit = await resolveByAuthTicket(song, hash, session, pref, trace);
+      if (hit) return hit;
+    } catch (e) {
+      trace.push('授权取流: ' + (e && e.message ? e.message : String(e)));
+    }
+    dev = await loadDevice();
+    if (song.vip) {
+      try {
+        hit = await resolveByTracker(song, dev, hash, session, trace);
+        if (hit) return hit;
+      } catch (e) {
+        trace.push('trackercdn v2+token: ' + (e && e.message ? e.message : String(e)));
+      }
+    }
+    try {
+      hit = await resolveByV5Url(song, dev, hash, session, pref, trace);
+      if (hit) return hit;
+    } catch (e) {
+      trace.push('v5/url+token: ' + (e && e.message ? e.message : String(e)));
+    }
+    return null;
+  }
+
+  async function tryWithQuality(song, hash, session, pref, dev, trace) {
+    var fallback = null;
+    var hit = null;
+    try {
+      hit = await resolveByAuthTicket(song, hash, session, pref, trace);
+      if (hit) {
+        if (meetsQuality(hit, pref)) return hit;
+        fallback = hit;
+      }
+    } catch (e) {
+      trace.push('授权取流: ' + (e && e.message ? e.message : String(e)));
+    }
+    try {
+      hit = await resolveByV5Url(song, dev, hash, session, pref, trace);
+      if (hit) {
+        if (meetsQuality(hit, pref)) return hit;
+        if (!fallback || playUrlRank(hit) > playUrlRank(fallback)) fallback = hit;
+      }
+    } catch (e) {
+      trace.push('v5/url+token: ' + (e && e.message ? e.message : String(e)));
+    }
+    if (song.vip || !fallback || playUrlRank(fallback) < 1) {
+      try {
+        hit = await resolveByTracker(song, dev, hash, session, trace);
+        if (hit) {
+          if (meetsQuality(hit, pref)) return hit;
+          if (!fallback || playUrlRank(hit) > playUrlRank(fallback)) fallback = hit;
+        }
+      } catch (e) {
+        trace.push('trackercdn v2+token: ' + (e && e.message ? e.message : String(e)));
+      }
+    }
+    return fallback;
+  }
+
+  async function alignCatalogAudioId(song, pref) {
+    var data = song && song.data && typeof song.data === 'object' ? song.data : {};
+    if (pref === 'standard') return song;
+    if (!data.kugouAuthTicket) return song;
+    var hasHigh = !!(asText(data.kugouHqHash) || asText(data.kugouSqHash));
+    if (!hasHigh) return song;
+    var key = asText(song.id).toLowerCase();
+    var cache = {};
+    try {
+      var stored = host.storage.get('fmcatalog.v2');
+      if (stored && typeof stored === 'object') cache = stored;
+    } catch (e) {}
+    var now = Date.now();
+    if (cache[key] && cache[key].id > 0 && (!cache[key].at || now - cache[key].at < 30 * 24 * 3600 * 1000)) {
+      var copy = extend({}, song);
+      copy.data = extend({}, data, { cloudAudioId: cache[key].id });
+      return copy;
+    }
+    var title = asText(song.title);
+    var artist = '';
+    if (Array.isArray(song.artists) && song.artists.length) artist = asText(song.artists[0].name);
+    var keyword = (title + ' ' + artist).trim();
+    if (!keyword) return song;
+    try {
+      var result = await searchSongs(keyword, 1, 10);
+      var match = null;
+      for (var i = 0; i < result.items.length; i++) {
+        var item = result.items[i];
+        var id = asInt(item.data && item.data.cloudAudioId);
+        if (!id) continue;
+        var sameRef = asText(item.id).toLowerCase() === key;
+        var sameHq = data.kugouHqHash && asText(item.data && item.data.kugouHqHash).toLowerCase() === asText(data.kugouHqHash).toLowerCase();
+        var sameSq = data.kugouSqHash && asText(item.data && item.data.kugouSqHash).toLowerCase() === asText(data.kugouSqHash).toLowerCase();
+        if (sameRef || sameHq || sameSq) { match = item; break; }
+      }
+      if (!match) return song;
+      var matchedId = asInt(match.data && match.data.cloudAudioId);
+      if (!matchedId) return song;
+      cache[key] = { id: matchedId, at: now };
+      try { host.storage.set('fmcatalog.v2', cache); } catch (e) {}
+      var next = extend({}, song);
+      next.data = extend({}, data, {
+        cloudAudioId: matchedId,
+        kugouHqHash: data.kugouHqHash || (match.data && match.data.kugouHqHash),
+        kugouSqHash: data.kugouSqHash || (match.data && match.data.kugouSqHash)
+      });
+      return next;
+    } catch (e) {
+      return song;
+    }
+  }
+
+  async function getAudioSource(song, preference) {
+    var pref = normalizePref(preference);
+    var hash = asText(song && song.id).toLowerCase();
+    if (!hash) throw host.sources.error('playback', '酷狗曲目缺少 hash');
+    var session = await ensureSession();
+    if (session && (!session.token || !session.userid)) session = null;
+    var trace = [];
+    var effective = await alignCatalogAudioId(song, pref);
+    var result = null;
+    if (session) {
+      result = await tryWithCredentials(effective, hash, session, pref, trace);
+    } else {
+      try {
+        var dev0 = await loadDevice();
+        result = await resolveByTracker(effective, dev0, hash, null, trace);
+      } catch (e) {
+        trace.push('trackercdn v2: ' + (e && e.message ? e.message : String(e)));
+      }
+    }
+    if (!result) {
+      try {
+        result = await resolveBySongInfo(effective, hash, trace);
+      } catch (e) {
+        trace.push('getSongInfo: ' + (e && e.message ? e.message : String(e)));
+      }
+    }
+    if (!result) {
+      var hint = song.vip
+        ? (session ? '这首歌要会员，账号里没拿到可用地址' : '这首歌要会员，登录酷狗账号后可以播放')
+        : '拿不到播放地址';
+      var reason = trace.join('；');
+      throw host.sources.error('playback', reason ? hint + '（' + reason + '）' : hint);
+    }
+    var out = {
+      url: result.url,
+      format: result.format || 'mp3',
+      headers: result.headers || { 'User-Agent': UA_PLAY }
+    };
+    if (result.bitrate) out.bitrate = result.bitrate;
+    return out;
+  }
+
+  // ---------- 歌词 ----------
+
+  async function decodeKrc(base64Text) {
+    var bytes;
+    try {
+      bytes = await host.codec.base64.decode(String(base64Text).replace(/\s+/g, ''));
+    } catch (e) {
+      throw new Error('KRC 不是有效的 base64');
+    }
+    if (!bytes || bytes.length < 8) throw new Error('KRC 太短');
+    if (bytes[0] !== 0x6b || bytes[1] !== 0x72 || bytes[2] !== 0x63 || bytes[3] !== 0x31) {
+      throw new Error('不是 KRC 格式');
+    }
+    var zip = new Uint8Array(bytes.length - 4);
+    for (var i = 0; i < zip.length; i++) {
+      zip[i] = bytes[i + 4] ^ KRC_KEY[i % KRC_KEY.length];
+    }
+    var inflated;
+    try {
+      inflated = await host.codec.zlib.decompress(zip);
+    } catch (e) {
+      throw new Error('KRC 解压失败');
+    }
+    var text = (await host.codec.utf8.decode(inflated)).replace(/^\uFEFF/, '');
+    if (!/(?:^|\n)\[\d+,\d+\]</.test(text)) throw new Error('KRC 里没有逐字数据');
+    return text;
+  }
+
+  async function decodeLrc(base64Text) {
+    var bytes = await host.codec.base64.decode(String(base64Text).replace(/\s+/g, ''));
+    var text = (await host.codec.utf8.decode(bytes)).replace(/^\uFEFF/, '');
+    if (!/\[\d{1,3}:\d{1,2}/.test(text)) throw new Error('LRC 里没有时间轴');
+    return text;
+  }
+
+  function rankLyricCandidates(list, durationSec) {
+    function weight(c) {
+      var value = c.score;
+      if (c.productFrom === '官方推荐歌词') value += 1000;
+      if (c.krcType === 1) value += 100;
+      var durMs = durationSec > 0 ? durationSec * 1000 : 0;
+      if (durMs > 0 && c.durationMs > 0) {
+        var gap = Math.abs(c.durationMs - durMs);
+        if (gap <= 1200) value += 80;
+        else if (gap >= 6000) value -= 500;
+      }
+      return value;
+    }
+    var ranked = list.slice();
+    ranked.sort(function (a, b) { return weight(b) - weight(a); });
+    return ranked;
+  }
+
+  async function downloadLyric(candidate, fmt) {
+    var text;
+    try {
+      var res = await host.net.fetch(LYRIC_DOWNLOAD, {
+        query: {
+          ver: 1, client: 'pc', fmt: fmt, charset: 'utf8',
+          id: candidate.id, accesskey: candidate.accessKey
+        },
+        headers: { 'User-Agent': UA_PLAY }, timeout: 12000
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      text = await res.text();
+    } catch (e) {
+      throw new Error('歌词下载失败');
+    }
+    try {
+      var body = JSON.parse(text);
+      if (body && typeof body === 'object' && typeof body.content === 'string' && body.content) {
+        return body.content;
+      }
+    } catch (e) {}
+    throw new Error('歌词下载无内容（' + fmt + '）');
+  }
+
+  async function getLyrics(song) {
+    var hash = asText(song && song.id);
+    if (!hash) return null;
+    var body = await requestJson(LYRIC_SEARCH, {
+      query: { ver: 1, man: 'yes', client: 'mobi', keyword: '', duration: '', hash: hash },
+      headers: { 'User-Agent': UA_PLAY }, timeout: 12000
+    }, '歌词搜索');
+    if (!body || typeof body !== 'object') throw new Error('歌词搜索返回格式异常');
+    var rawList = body.candidates;
+    var candidates = [];
+    if (Array.isArray(rawList)) {
+      for (var i = 0; i < rawList.length; i++) {
+        var item = rawList[i];
+        if (!item || typeof item !== 'object') continue;
+        if (item.id == null || item.accesskey == null) continue;
+        candidates.push({
+          id: String(item.id), accessKey: String(item.accesskey),
+          song: asText(item.song), singer: asText(item.singer),
+          durationMs: asInt(item.duration),
+          score: typeof item.score === 'number' ? item.score : 0,
+          krcType: asInt(item.krctype), productFrom: asText(item.product_from)
+        });
+      }
+    }
+    if (!candidates.length) return null;
+    var durationSec = song.durationMs ? asNum(song.durationMs) / 1000 : 0;
+    var ranked = rankLyricCandidates(candidates, durationSec);
+    var lastError = '歌词下载失败';
+    for (var j = 0; j < Math.min(4, ranked.length); j++) {
+      var hit = ranked[j];
+      try {
+        var raw = await downloadLyric(hit, 'krc');
+        return { raw: await decodeKrc(raw), format: 'krc' };
+      } catch (e) {
+        lastError = e && e.message ? e.message : String(e);
+      }
+      try {
+        var lrcRaw = await downloadLyric(hit, 'lrc');
+        return { raw: await decodeLrc(lrcRaw), format: 'lrc' };
+      } catch (e2) {
+        lastError = e2 && e2.message ? e2.message : String(e2);
+      }
+    }
+    throw new Error(lastError);
+  }
+
+  // ---------- 账号云端：歌单 ----------
+
+  function cloudHeaders(session) {
+    return {
+      'x-router': 'cloudlist.service.kugou.com',
+      'Cookie': 'token=' + session.token + '; userid=' + session.userid
+    };
+  }
+
+  function userIdInt(session) {
+    return asInt(session.userid);
+  }
+
+  async function fetchCloudPlaylistRows(session) {
+    var body = {
+      userid: session.userid, token: session.token, total_ver: 979,
+      type: 2, page: 1, pagesize: 100
+    };
+    var json = await postSigned(GW + '/v7/get_all_list', body, {
+      headers: cloudHeaders(session),
+      params: { plat: 1, userid: userIdInt(session), token: session.token },
+      what: '酷狗账号歌单'
+    });
+    var data = json && json.data;
+    var info = data && typeof data === 'object' ? data.info : null;
+    if (json && json.status === 1 && Array.isArray(info)) return info;
+    var detail = 'status=' + (json && json.status != null ? json.status : '-');
+    if (isDeadResponse(json)) detail += ' 登录已失效';
+    throw new Error('账号歌单没读到（' + detail + '）');
+  }
+
+  function cloudPlaylistFromRow(raw, userid) {
+    var name = firstText([raw.name, raw.listname, raw.list_name]);
+    var owner = firstText([raw.list_create_userid, raw.userid, raw.create_userid]);
+    var pic = firstText([raw.pic, raw.list_pic, raw.img]);
+    var listid = firstText([raw.listid, raw.list_id]);
+    var gid = firstText([raw.global_collection_id, raw.gid]);
+    var out = {
+      id: listid || gid,
+      name: name || '未命名歌单',
+      trackCount: asInt(firstText([raw.count, raw.song_count, raw.list_count])),
+      isOwn: !owner || owner === String(userid),
+      isLiked: name.trim() === '我喜欢'
+    };
+    if (pic) out.coverUrl = httpsImage(pic) || null;
+    if (gid) out.data = { gid: gid };
+    return out;
+  }
+
+  async function getUserPlaylists() {
+    var session = await requireSession();
+    var rows = await fetchCloudPlaylistRows(session);
+    var out = [];
+    for (var i = 0; i < rows.length; i++) {
+      if (!rows[i] || typeof rows[i] !== 'object') continue;
+      var item = cloudPlaylistFromRow(rows[i], session.userid);
+      if (item.id) out.push(item);
+    }
+    return out;
+  }
+
+  async function fetchCloudTracks(session, playlistId, page, pageSize) {
+    var p = page && page > 0 ? page : 1;
+    var size = pageSize && pageSize > 0 ? pageSize : 300;
+    var listid = asText(playlistId);
+    if (listid && !/^collection_/.test(listid)) {
+      try {
+        var body = {
+          listid: /^\d+$/.test(listid) ? asInt(listid) : listid,
+          userid: session.userid, type: 0, page: p, pagesize: size,
+          area_code: 1, allplatform: 1, show_cover: 1, token: session.token
+        };
+        var json = await postSigned(GW + '/v4/get_list_all_file_v3', body, {
+          headers: cloudHeaders(session), what: '酷狗歌单歌曲'
+        });
+        var rows = firstRowArray(json && json.data);
+        if (rows.length) return rows;
+      } catch (e) {}
+    }
+    var gids = [];
+    if (/^collection_/.test(listid)) gids.push(listid);
+    else if (listid) gids.push('collection_3_' + session.userid + '_' + listid + '_0');
+    if (!gids.length) return [];
+    var dev = await loadDevice();
+    for (var g = 0; g < gids.length; g++) {
+      try {
+        var params = extend(await baseParams(dev), {
+          area_code: 1, begin_idx: (p - 1) * size, plat: 1, type: 1, mode: 1,
+          personal_switch: 1, extend_fields: 'abtags,hot_cmt,popularization',
+          pagesize: size, global_collection_id: gids[g],
+          token: session.token, userid: session.userid
+        });
+        var res = await getSigned(GW + '/pubsongs/v2/get_other_list_file_nofilt', params,
+          cloudHeaders(session), UA_ANDROID, 12000, '酷狗歌单歌曲');
+        var list = firstRowArray(res && res.data);
+        if (list.length) return list;
+      } catch (e) {}
+    }
+    return [];
+  }
+
+  async function getPlaylistTracks(playlistId, page, pageSize) {
+    var session = await requireSession();
+    var rows = await fetchCloudTracks(session, playlistId, page, pageSize);
+    var items = [];
+    for (var i = 0; i < rows.length; i++) {
+      var song = songFromRow(rows[i]);
+      if (song) items.push(song);
+    }
+    return pageOf(items, items.length, rows.length >= (pageSize || 300));
+  }
+
+  async function getLikedSongs(page, pageSize) {
+    var session = await requireSession();
+    var lists = await getUserPlaylists();
+    var liked = null;
+    for (var i = 0; i < lists.length; i++) {
+      if (lists[i].isLiked) { liked = lists[i]; break; }
+    }
+    if (!liked) return pageOf([], 0, false);
+    return await getPlaylistTracks(liked.id, page, pageSize);
+  }
+
+  // ---------- 账号云端：每日推荐 / FM ----------
+
+  async function fetchDailyRecommend(session) {
+    var json = await postSigned(GW + '/everyday_song_recommend', {
+      platform: 'android', userid: session.userid, clienttime: unixNow()
+    }, {
+      headers: { 'x-router': 'everydayrec.service.kugou.com' },
+      what: '酷狗每日推荐'
+    });
+    return songsFromJson(json);
+  }
+
+  async function getDailySongs() {
+    var session = await requireSession();
+    return await fetchDailyRecommend(session);
+  }
+
+  async function getFmChannels() {
+    return [
+      { id: 'normal', name: '智能红心' },
+      { id: 'small', name: '小众' },
+      { id: 'classic', name: '经典' },
+      { id: 'hot', name: '热门' },
+      { id: 'vip', name: 'VIP' }
+    ];
+  }
+
+  async function fetchPersonalFm(session, opts) {
+    opts = opts || {};
+    var dev = await loadDevice();
+    var clienttime = unixNow();
+    var hasFeedback = !!opts.feedbackHash;
+    var action = hasFeedback ? (opts.feedbackGarbage ? 'garbage' : 'play') : (opts.action || 'login');
+    var body = {
+      userid: userIdInt(session), appid: APP_ID, clienttime: String(clienttime),
+      mid: dev.mid, action: action, recommend_source_locked: 0, song_pool_id: 0,
+      callerid: 0, m_type: 0, platform: 'android', area_code: 1,
+      mode: opts.mode || 'normal', playlist_ver: 2, vip_type: 0, vip_flags: 0,
+      remain_songcnt: Math.max(0, opts.remain || 0), clientver: CONCEPT_VER,
+      key: await md5Hex(String(APP_ID) + ANDROID_SALT + CONCEPT_VER + clienttime),
+      fakem: 'ca981cfc583a4c37f28d2d49000013c16a0a', token: session.token
+    };
+    if (hasFeedback) {
+      body.hash = String(opts.feedbackHash).toLowerCase();
+      body.songid = String(opts.feedbackSongId || 0);
+      body.playtime = Math.max(0, Math.round(opts.feedbackPlaytime || 0));
+      if (opts.feedbackOverplay) body.is_overplay = 1;
+      if (curFmMark) body.cur_mark = curFmMark;
+    }
+    var json = await postSigned(GW + '/persnfm.service/v2/personal_recommend', body, {
+      headers: { 'Cookie': 'token=' + session.token + '; userid=' + session.userid },
+      appid: APP_ID, clientver: CONCEPT_VER, salt: ANDROID_SALT, ua: UA_CONCEPT,
+      timeout: 15000, what: '酷狗私人 FM'
+    });
+    if (json && json.data && typeof json.data === 'object' && asText(json.data.cur_mark)) {
+      curFmMark = asText(json.data.cur_mark);
+    }
+    return songsFromJson(json);
+  }
+
+  async function fetchStyleCard(session, cardId) {
+    var dev = await loadDevice();
+    var clienttime = Date.now();
+    var fakem = '60f7ebf1f812edbac3c63a7310001701760f';
+    var body = {
+      appid: APP_ID, clientver: CLIENT_VER, platform: 'android', clienttime: clienttime,
+      userid: userIdInt(session),
+      key: await md5Hex(String(APP_ID) + ANDROID_SALT + CLIENT_VER + clienttime),
+      fakem: fakem, area_code: 1, mid: dev.mid, uuid: '-', client_playlist: [],
+      u_info: 'a0c35cd40af564444b5584c2754dedec'
+    };
+    var json = await postSigned(GW + '/singlecardrec.service/v1/single_card_recommend', body, {
+      params: { card_id: cardId, fakem: fakem, area_code: 1, platform: 'ios' },
+      what: '酷狗风格卡'
+    });
+    return songsFromJson(json);
+  }
+
+  async function getFmTracks(channelId) {
+    var session = await requireSession();
+    var mode = asText(channelId) || 'normal';
+    var tracks;
+    if (mode === 'normal' || mode === 'small') {
+      tracks = await fetchPersonalFm(session, { action: 'login', mode: mode });
+    } else {
+      var cardId = mode === 'classic' ? 2 : (mode === 'hot' ? 3 : (mode === 'vip' ? 6 : 2));
+      tracks = await fetchStyleCard(session, cardId);
+    }
+    return pageOf(tracks, tracks.length, false);
+  }
+
+  async function reportFmFeedback(song, feedback) {
+    var session = await requireSession();
+    feedback = feedback || {};
+    var garbage = feedback.garbage === true || feedback.action === 'garbage';
+    var data = song && song.data && typeof song.data === 'object' ? song.data : {};
+    var tracks = await fetchPersonalFm(session, {
+      feedbackHash: song ? song.id : '',
+      feedbackPlaytime: asNum(feedback.playtime),
+      feedbackOverplay: feedback.overplay === true,
+      feedbackGarbage: garbage,
+      feedbackSongId: asInt(data.cloudAudioId),
+      remain: asInt(feedback.remain),
+      mode: asText(feedback.mode) || 'normal'
+    });
+    return tracks;
+  }
+
+  // ---------- 账号云端：写入 ----------
+
+  function artistsText(song) {
+    if (Array.isArray(song.artists) && song.artists.length) {
+      var names = [];
+      for (var i = 0; i < song.artists.length; i++) {
+        var n = song.artists[i] && asText(song.artists[i].name);
+        if (n) names.push(n);
+      }
+      if (names.length) return names.join('、');
+    }
+    return '未知歌手';
+  }
+
+  async function ensureKugouSong(song, session) {
+    var d = song && song.data && typeof song.data === 'object' ? song.data : {};
+    var source = asText(song && song.source);
+    var ref = asText(song && song.id);
+    var needMatch = !ref || (source && source !== SOURCE_ID) || !d.cloudAudioId;
+    if (needMatch) {
+      var keyword = (asText(song.title) + ' ' + artistsText(song)).trim();
+      if (keyword) {
+        try {
+          var found = await searchSongs(keyword, 1, 10);
+          if (found.items.length) {
+            return found.items[0];
+          }
+        } catch (e) {}
+      }
+    }
+    if (!ref) throw new Error('酷狗里没找到同款，换一首试试');
+    return song;
+  }
+
+  function ensureOk(json, what) {
+    if (!json) throw new Error(what + '失败：没有回包');
+    if (json.status === 1 || json.error_code === 0) return;
+    var detail = firstText([json.error, json.msg]);
+    throw new Error(what + '失败' + (json.error_code != null ? '（' + json.error_code + '）' : '') + (detail ? '：' + detail : ''));
+  }
+
+  async function addSongsToCloudList(session, listid, song) {
+    var d = song && song.data && typeof song.data === 'object' ? song.data : {};
+    var body = {
+      userid: session.userid, token: session.token,
+      listid: /^\d+$/.test(String(listid)) ? asInt(listid) : listid,
+      list_ver: 0, type: 0, slow_upload: 1, scene: 'false;null',
+      data: [{
+        number: 1,
+        name: (asText(song.title) + ' - ' + artistsText(song)).trim(),
+        hash: asText(song.id), size: 0, sort: 0, timelen: 0, bitrate: 0,
+        album_id: asInt(d.albumId), mixsongid: asInt(d.cloudAudioId)
+      }]
+    };
+    var json = await postSigned(GW + '/cloudlist.service/v6/add_song', body, {
+      params: {
+        last_time: unixNow(), last_area: 'gztx',
+        userid: userIdInt(session), token: session.token
+      },
+      what: '往歌单加歌'
+    });
+    ensureOk(json, '往歌单加歌');
+  }
+
+  async function removeSongsFromCloudList(session, listid, fileids) {
+    if (!fileids.length) return;
+    var data = [];
+    for (var i = 0; i < fileids.length; i++) {
+      data.push({ fileid: /^\d+$/.test(String(fileids[i])) ? asInt(fileids[i]) : fileids[i] });
+    }
+    var body = {
+      listid: /^\d+$/.test(String(listid)) ? asInt(listid) : listid,
+      userid: session.userid, data: data, type: 0, token: session.token, list_ver: 0
+    };
+    var json = await postSigned(GW + '/v4/delete_songs', body, {
+      headers: cloudHeaders(session), what: '从歌单移除'
+    });
+    ensureOk(json, '从歌单移除');
+  }
+
+  async function createCloudPlaylist(session, name) {
+    var body = {
+      userid: session.userid, token: session.token, total_ver: 0, name: name,
+      type: 0, source: 1, is_pri: 0, list_create_userid: session.userid,
+      list_create_listid: 0, list_create_gid: '', from_shupinmv: 0
+    };
+    var json = await postSigned(GW + '/cloudlist.service/v5/add_list', body, {
+      params: {
+        last_time: unixNow(), last_area: 'gztx',
+        userid: userIdInt(session), token: session.token
+      },
+      what: '新建歌单'
+    });
+    ensureOk(json, '新建歌单');
+    var data = json && json.data && typeof json.data === 'object' && !Array.isArray(json.data) ? json.data : {};
+    var listid = firstText([data.listid, data.list_id]);
+    var gid = firstText([data.global_collection_id, data.gid]);
+    if (!listid && !gid) {
+      // 服务端 add_list 的回包不一定带新歌单 id，重新拉一次账号歌单按名字找最新的那个。
+      try {
+        var rows = await fetchCloudPlaylistRows(session);
+        var found = null;
+        for (var i = rows.length - 1; i >= 0; i--) {
+          var row = rows[i];
+          if (!row || typeof row !== 'object') continue;
+          if (firstText([row.name, row.listname, row.list_name]) !== name) continue;
+          var item = cloudPlaylistFromRow(row, session.userid);
+          if (item && item.id) { found = item; break; }
+        }
+        if (found) {
+          found.name = name;
+          found.trackCount = 0;
+          found.isOwn = true;
+          found.isLiked = false;
+          return found;
+        }
+      } catch (e) {}
+    }
+    var out = { id: listid || gid, name: name, trackCount: 0, isOwn: true, isLiked: false };
+    if (gid) out.data = { gid: gid };
+    return out;
+  }
+
+  async function matchingFileid(session, listid, song, rows) {
+    var ref = asText(song && song.id).toLowerCase();
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      if (!row || typeof row !== 'object') continue;
+      var hash = asText(row.hash != null ? row.hash : (row.audio_info && row.audio_info.hash)).toLowerCase();
+      if (hash && ref && hash === ref) {
+        var fileid = firstText([row.fileid, row.file_id]);
+        if (fileid) return fileid;
+      }
+    }
+    var d = song && song.data && typeof song.data === 'object' ? song.data : {};
+    return asText(d.cloudFileid);
+  }
+
+  async function likeSong(song, liked) {
+    var session = await requireSession();
+    var lists = await getUserPlaylists();
+    var likedList = null;
+    for (var i = 0; i < lists.length; i++) {
+      if (lists[i].isLiked) { likedList = lists[i]; break; }
+    }
+    if (!likedList) throw new Error('账号里没找到「我喜欢」歌单');
+    var rows = await fetchCloudTracks(session, likedList.id, 1, 300);
+    if (liked) {
+      var matched = await ensureKugouSong(song, session);
+      var exists = false;
+      for (var j = 0; j < rows.length; j++) {
+        var row = rows[j];
+        var h = asText(row && (row.hash != null ? row.hash : (row.audio_info && row.audio_info.hash))).toLowerCase();
+        if (h && h === asText(matched.id).toLowerCase()) { exists = true; break; }
+      }
+      if (exists) return { changed: false, song: matched };
+      await addSongsToCloudList(session, likedList.id, matched);
+      return { changed: true, song: matched };
+    }
+    var fileid = await matchingFileid(session, likedList.id, song, rows);
+    if (!fileid) throw new Error('云端没找到这首歌，刷新后再试');
+    await removeSongsFromCloudList(session, likedList.id, [fileid]);
+    return { changed: true };
+  }
+
+  async function addSongToPlaylist(playlistId, song) {
+    var session = await requireSession();
+    var rows = await fetchCloudTracks(session, playlistId, 1, 300);
+    var matched = await ensureKugouSong(song, session);
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var h = asText(row && (row.hash != null ? row.hash : (row.audio_info && row.audio_info.hash))).toLowerCase();
+      if (h && h === asText(matched.id).toLowerCase()) return { changed: false, song: matched };
+    }
+    await addSongsToCloudList(session, playlistId, matched);
+    return { changed: true, song: matched };
+  }
+
+  async function removeSongFromPlaylist(playlistId, song) {
+    var session = await requireSession();
+    var rows = await fetchCloudTracks(session, playlistId, 1, 300);
+    var fileid = await matchingFileid(session, playlistId, song, rows);
+    if (!fileid) throw new Error('云端没找到这首歌，刷新后再试');
+    await removeSongsFromCloudList(session, playlistId, [fileid]);
+    return null;
+  }
+
+  async function createPlaylist(name) {
+    var session = await requireSession();
+    var clean = asText(name);
+    if (!clean) throw new Error('歌单名不能为空');
+    return await createCloudPlaylist(session, clean);
+  }
+
+  async function deletePlaylist(playlistId) {
+    var session = await requireSession();
+    var dev = await loadDevice();
+    var num = /^\d+$/.test(String(playlistId)) ? asInt(playlistId) : playlistId;
+    var pool = '0123456789abcdefghijklmnopqrstuvwxyz';
+    var rnd = await host.crypto.randomBytes(6);
+    var aes = '';
+    for (var i = 0; i < 6; i++) aes += pool[rnd[i] % pool.length];
+    var digest = await md5Hex(aes);
+    var keyHex = digest.substring(0, 16);
+    var ivHex = digest.substring(16, 32);
+    var plain = JSON.stringify({ listid: num, total_ver: 0, type: 1 });
+    var dataStr = await host.crypto.aes.encrypt(plain, keyHex, {
+      mode: 'cbc', iv: ivHex, padding: true, output: 'base64'
+    });
+    var p = await host.crypto.rsa.encrypt(JSON.stringify({
+      aes: aes, uid: String(session.userid || ''), token: session.token
+    }), RSA_LITE_MODULUS, { padding: 'pkcs1', output: 'hex' });
+    p = String(p || '').toUpperCase();
+    var clienttime = unixNow();
+    var key = await md5Hex(String(APP_ID) + ANDROID_SALT + CLIENT_VER + clienttime);
+    var query = {
+      dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID, clientver: CLIENT_VER,
+      clienttime: clienttime, token: session.token, userid: userIdInt(session),
+      last_area: 'gztx', last_time: clienttime, p: p, key: key
+    };
+    query.signature = await signSorted(ANDROID_SALT, query, dataStr);
+    var res;
+    try {
+      res = await host.net.fetch(GW + '/v2/delete_list', {
+        method: 'POST',
+        query: query,
+        body: dataStr,
+        headers: {
+          'Content-Type': 'application/json;charset=utf-8',
+          'x-router': 'cloudlist.service.kugou.com',
+          'User-Agent': UA_ANDROID
+        },
+        timeout: 15000
+      });
+    } catch (e) {
+      throw new Error('删除歌单：' + (e && e.message ? e.message : String(e)));
+    }
+    if (!res.ok) throw new Error('删除歌单失败（HTTP ' + res.status + '）');
+    var bytes = await res.bytes();
+    var text = '';
+    try {
+      text = await host.crypto.aes.decrypt(bytes, keyHex, {
+        mode: 'cbc', iv: ivHex, padding: true, output: 'utf8'
+      });
+    } catch (e) {
+      text = '';
+    }
+    if (!text) text = await host.codec.utf8.decode(bytes);
+    var json;
+    try {
+      json = JSON.parse(text);
+    } catch (e) {
+      throw new Error('删除歌单返回格式异常');
+    }
+    ensureOk(json, '删除歌单');
+    return null;
+  }
+
+  // ---------- 注册能力 ----------
+
+  host.sources.register({
+    id: SOURCE_ID,
+    capabilities: {
+      'search@1': { searchSongs: searchSongs },
+      'playback.audio@1': {
+        qualities: ['standard', 'high', 'lossless'],
+        foreignSongs: false,
+        timeoutMs: 60000,
+        getAudioSource: getAudioSource
+      },
+      'lyrics@1': { getLyrics: getLyrics },
+      'auth@1': {
+        restoreSession: restoreSession,
+        logout: logout
+      },
+      'library@1': {
+        getUserPlaylists: getUserPlaylists,
+        getPlaylistTracks: getPlaylistTracks,
+        getLikedSongs: getLikedSongs
+      },
+      'recommendations@1': {
+        getDailySongs: getDailySongs,
+        getFmChannels: getFmChannels,
+        getFmTracks: getFmTracks,
+        reportFmFeedback: reportFmFeedback
+      },
+      'mutations@1': {
+        likeSong: likeSong,
+        addSongToPlaylist: addSongToPlaylist,
+        removeSongFromPlaylist: removeSongFromPlaylist,
+        createPlaylist: createPlaylist,
+        deletePlaylist: deletePlaylist
+      }
+    }
+  });
+
+  return {
+    dispose: function () {}
+  };
+};

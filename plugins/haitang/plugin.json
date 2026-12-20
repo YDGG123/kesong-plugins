@@ -1,0 +1,29 @@
+{
+  "plugin": 1,
+  "id": "kesong-haitang",
+  "name": "海棠补源",
+  "version": "1.0.0",
+  "host": ">=1.3.0 <2.0.0",
+  "main": "index.js",
+  "author": "可颂",
+  "description": "可颂官方纯音源插件：通过海棠接口为酷我音乐补完整音源地址。",
+  "homepage": "https://github.com/YDGG123/kesong",
+  "permissions": ["net"],
+  "hosts": [
+    "musicapi.haitangw.net",
+    "*.haitangw.net",
+    "*.haitangwang.cn",
+    "*.kuwo.cn",
+    "*.kuwo.com.cn",
+    "*.sycdn.kuwo.cn"
+  ],
+  "sources": [
+    {
+      "id": "haitang",
+      "name": "海棠",
+      "shortName": "海棠",
+      "color": "#EC4899",
+      "requires": ["playback.audio@1"]
+    }
+  ]
+}

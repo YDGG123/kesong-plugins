@@ -1,0 +1,29 @@
+{
+  "plugin": 1,
+  "id": "kesong-vkeys",
+  "name": "vkeys 补源",
+  "version": "1.0.0",
+  "host": ">=1.3.0 <2.0.0",
+  "main": "index.js",
+  "author": "可颂",
+  "description": "可颂官方纯音源插件：通过 vkeys 公共接口为 QQ 音乐补会员曲与下架曲地址。",
+  "homepage": "https://github.com/YDGG123/kesong",
+  "permissions": ["net"],
+  "hosts": [
+    "api.vkeys.cn",
+    "*.qqmusic.qq.com",
+    "*.stream.qqmusic.qq.com",
+    "ws.stream.qqmusic.qq.com",
+    "isure.stream.qqmusic.qq.com",
+    "dl.stream.qqmusic.qq.com"
+  ],
+  "sources": [
+    {
+      "id": "vkeys",
+      "name": "vkeys",
+      "shortName": "vkeys",
+      "color": "#8B5CF6",
+      "requires": ["playback.audio@1"]
+    }
+  ]
+}

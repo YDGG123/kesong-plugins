@@ -1,5 +1,51 @@
 {
   "schema": 1,
   "name": "可颂官方插件源",
-  "plugins": []
+  "plugins": [
+    {
+      "id": "kesong-kuwo",
+      "version": "1.0.0",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-kuwo-1.0.0.mplugin",
+      "sha256": "22e4016244247a86129daa880ebdfef54f81cf37627c6823d08f23d784086fad",
+      "name": "酷我音乐",
+      "author": "可颂",
+      "description": "搜索、取流与歌词。"
+    },
+    {
+      "id": "kesong-qq",
+      "version": "1.0.0",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-qq-1.0.0.mplugin",
+      "sha256": "44e32b55bf9c9661c19930b4b23d20ef901cafda4cb2fb5b98fbbeafd3457c6c",
+      "name": "QQ 音乐",
+      "author": "可颂",
+      "description": "搜索、vkey 取流与歌词。"
+    },
+    {
+      "id": "kesong-vkeys",
+      "version": "1.0.0",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-vkeys-1.0.0.mplugin",
+      "sha256": "98b067d02a84a034ac292b76884a0ca4c92aea5528ce5863e125edc0e4295bc5",
+      "name": "vkeys 音源",
+      "author": "可颂",
+      "description": "QQ 音乐的社区备用音源解析器。"
+    },
+    {
+      "id": "kesong-haitang",
+      "version": "1.0.0",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-haitang-1.0.0.mplugin",
+      "sha256": "8643506d131b5b419e6562a76cdefd63039220ef43e69c8b1e61185adfa371a3",
+      "name": "海棠音源",
+      "author": "可颂",
+      "description": "酷我音乐的社区备用音源解析器。"
+    },
+    {
+      "id": "kesong-kugou",
+      "version": "1.0.0",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-kugou-1.0.0.mplugin",
+      "sha256": "c5d613b1ad16de7b224038269ca2a673a65cc6f91dbf8997443181b842335630",
+      "name": "酷狗音乐",
+      "author": "可颂",
+      "description": "搜索、取流、歌词、账号歌单、每日推荐与私人 FM。"
+    }
+  ]
 }
