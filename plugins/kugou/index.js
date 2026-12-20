@@ -323,10 +323,309 @@ module.exports.activate = function (host) {
     } catch (e) {}
   }
 
+  // ---------- 短信登录 / 会话续期 / 会员状态 ----------
+
+  var LOGIN_KEY = 'c24f74ca2820225badc01946dba4fdf7';
+  var LOGIN_IV = 'adc01946dba4fdf7';
+  var LOGIN_T1_KEY = '5e4ef500e9597fe004bd09a46d8add98';
+  var LOGIN_T1_IV = '04bd09a46d8add98';
+  var LOGIN_T2_KEY = 'fd14b35e3f81af3817a20ae7adae7020';
+  var LOGIN_T2_IV = '17a20ae7adae7020';
+  var LOGIN_MAC = '02:00:00:00:00:00';
+  var LOGIN_GIT = '5f0b7c4';
+  var LOGIN_RETRY_HOST = 'https://loginserviceretry.kugou.com';
+  var LOGIN_ANDROID_HOST = 'http://login.user.kugou.com';
+
+  async function aesHex(data, key, iv) {
+    return await host.crypto.aes.encrypt(data, key, { iv: iv, output: 'hex' });
+  }
+
+  async function aesDecText(hex, key, iv) {
+    var bytes = await host.codec.hex.decode(hex);
+    return await host.crypto.aes.decrypt(bytes, key, { iv: iv, output: 'utf8' });
+  }
+
+  function loginSaltKey(dateTimeMs) {
+    return host.crypto.md5(APP_ID + ANDROID_SALT + CLIENT_VER + dateTimeMs);
+  }
+
+  function guidOf(dev) {
+    return host.crypto.md5('kesong-guid-' + dev.mid);
+  }
+
+  function devOf(dev) {
+    return String(host.crypto.md5('kesong-dev-' + dev.mid)).toUpperCase();
+  }
+
+  async function liteT1(nowMs) {
+    return await aesHex('|' + nowMs, LOGIN_T1_KEY, LOGIN_T1_IV);
+  }
+
+  async function liteT2(dev, nowMs) {
+    var text = guidOf(dev) + '|0f607264fc6318a92b9e13c65db7cd3c|' + LOGIN_MAC + '|' + devOf(dev) + '|' + nowMs;
+    return await aesHex(text, LOGIN_T2_KEY, LOGIN_T2_IV);
+  }
+
+  async function sendSmsCode(mobile) {
+    var phone = asText(mobile).replace(/\s+/g, '');
+    if (!phone) throw new Error('请输入手机号');
+    var body = { businessid: 5, mobile: phone, plat: 3 };
+    var bodyText = JSON.stringify(body);
+    var dev = await loadDevice();
+    var query = {
+      dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID,
+      clientver: CLIENT_VER, clienttime: unixNow()
+    };
+    query.signature = await signSorted(ANDROID_SALT, query, bodyText);
+    var json = await requestJson(LOGIN_ANDROID_HOST + '/v7/send_mobile_code', {
+      method: 'POST', query: query, headers: { 'User-Agent': UA_ANDROID },
+      body: bodyText, timeout: 12000
+    }, '验证码发送');
+    var status = asInt(json && json.status);
+    var errorCode = asInt(json && json.error_code);
+    if (status !== 1) {
+      if (errorCode === 20028) throw new Error('触发安全验证，请改用扫码登录');
+      var msg = asText(json && (json.error || json.msg));
+      throw new Error(msg || '验证码发送失败，号码或频率可能被限制');
+    }
+    return true;
+  }
+
+  async function smsLogin(mobile, code) {
+    var phone = asText(mobile).replace(/\s+/g, '');
+    var verify = asText(code);
+    if (!phone || !verify) throw new Error('请输入手机号和验证码');
+    var dateTime = Date.now();
+    var randomKey = await randomDeviceString(16);
+    randomKey = randomKey.toLowerCase();
+    var realKey = await host.crypto.md5(randomKey);
+    var encrypted = await host.crypto.aes.encrypt(
+      JSON.stringify({ mobile: phone, code: verify }),
+      realKey,
+      { iv: realKey.substring(realKey.length - 16), output: 'hex' }
+    );
+    var masked = phone.length >= 11 ? phone.substring(0, 2) + '*****' + phone.substring(10, 11) : phone;
+    var dev = await loadDevice();
+    var pk = await host.crypto.rsa.encrypt(
+      JSON.stringify({ clienttime_ms: dateTime, key: randomKey }),
+      RSA_LITE_MODULUS,
+      { padding: 'none', output: 'hex' }
+    );
+    var body = {
+      plat: 1, support_multi: 1,
+      t1: await liteT1(dateTime), t2: await liteT2(dev, dateTime),
+      clienttime_ms: dateTime, mobile: masked,
+      key: loginSaltKey(dateTime), pk: String(pk).toUpperCase(),
+      params: encrypted, dfid: dev.dfid, dev: devOf(dev), gitversion: LOGIN_GIT
+    };
+    var query = {
+      dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID,
+      clientver: CLIENT_VER, clienttime: unixNow()
+    };
+    var bodyText = JSON.stringify(body);
+    query.signature = await signSorted(ANDROID_SALT, query, bodyText);
+    var json = await requestJson(LOGIN_RETRY_HOST + '/v7/login_by_verifycode', {
+      method: 'POST', query: query,
+      headers: { 'User-Agent': UA_ANDROID, 'support-calm': '1' },
+      body: bodyText, timeout: 15000
+    }, '短信登录');
+    var data = json && json.data;
+    var accounts = data && Array.isArray(data.info_list) ? data.info_list : [];
+    if (asInt(json && json.status) !== 1) {
+      var detail = asText(json && (json.error || json.errmsg || json.msg));
+      var ec = asText(json && json.error_code);
+      throw new Error('登录失败：' + (detail || (ec ? 'errcode=' + ec : '验证码可能过期或无效')));
+    }
+    if (accounts.length > 1) throw new Error('该手机号绑定多个酷狗账号，请改用扫码登录');
+    if (accounts.length === 1) data = extend({}, data, accounts[0]);
+    var token = asText(data && data.token);
+    var userid = asText(data && data.userid);
+    if (!token && data && asText(data.secu_params)) {
+      try {
+        var plain = await aesDecText(asText(data.secu_params), realKey, realKey.substring(realKey.length - 16));
+        var parsed = JSON.parse(plain);
+        token = asText(parsed.token);
+        if (asText(parsed.userid)) userid = asText(parsed.userid);
+      } catch (e) {}
+    }
+    if (!token) throw new Error('登录成功但没拿到 token');
+    return await saveLoginSession(token, userid, asText(data.nickname || data.nick_name), asText(data.pic || data.pic_url));
+  }
+
+  async function saveLoginSession(token, userid, nickname, avatar) {
+    var dev = await loadDevice();
+    sessionCache = {
+      token: token, userid: userid, nickname: nickname || '',
+      avatar: avatar || '', dfid: dev.dfid, mid: dev.mid,
+      vipType: null, membershipLabel: '', isMember: null, expireAtMs: null
+    };
+    try { await host.secrets.set('session', JSON.stringify(sessionCache)); } catch (e) {}
+    var out = {
+      userId: userid,
+      credentials: { token: token, userid: userid, nickname: nickname || '', avatar: avatar || '', dfid: dev.dfid, mid: dev.mid, registered: dev.registered === true }
+    };
+    if (nickname) out.nickname = nickname;
+    if (avatar) out.avatarUrl = avatar;
+    return out;
+  }
+
+  async function refreshVipIntoSession(session) {
+    var dev = await loadDevice();
+    var params = {
+      appid: CONCEPT_APP_ID, clientver: CONCEPT_VER, mid: dev.mid, dfid: dev.dfid,
+      uuid: '-', srcappid: SRC_APP_ID, clienttime: unixNow(), kugouid: session.userid,
+      clienttoken: session.token, clientappid: CONCEPT_APP_ID
+    };
+    params.signature = await signSorted(ANDROID_SALT, params, '');
+    try {
+      var json = await requestJson(GW + '/kugouvip/v1/batch_union_vipinfo', {
+        method: 'POST', query: params,
+        headers: { 'User-Agent': UA_CONCEPT, 'KG-FAKE': session.userid, dfid: dev.dfid, mid: dev.mid },
+        body: JSON.stringify({
+          product_type: 'svip', busi_type: 'concept',
+          useridlist: [asInt(session.userid)], get_type: 3
+        }), timeout: 12000
+      }, '会员状态');
+      if (asInt(json && json.status) === 1 && json.data) {
+        var nodes = [];
+        (function walk(node, depth) {
+          if (!node || depth > 5) return;
+          if (Array.isArray(node)) { for (var i = 0; i < node.length; i++) walk(node[i], depth + 1); return; }
+          if (typeof node !== 'object') return;
+          if (node.product_type != null || node.vip_type != null || node.is_paid_vip != null) nodes.push(node);
+          for (var k in node) if (Object.prototype.hasOwnProperty.call(node, k)) walk(node[k], depth + 1);
+        })(json.data, 0);
+        var active = null, bestExpire = 0, mainType = 0;
+        for (var i = 0; i < nodes.length; i++) {
+          var n = nodes[i];
+          var exp = asInt(n.expire_time || n.exp_date || n.expireTime || n.end_time || 0);
+          if (exp > 99999999999) exp = Math.floor(exp / 1000);
+          if (exp > 9999999999) exp = Math.floor(exp / 1000);
+          if (exp > 0 && exp < 1000000000) exp = exp * 1000;
+          var isVip = n.is_vip === true || asInt(n.is_vip) === 1 || asText(n.product_type) === 'svip';
+          if (n.product_type != null || n.is_paid_vip != null) {
+            if (isVip && (!active || exp > bestExpire)) { active = n; bestExpire = exp; }
+          } else {
+            var vt = asInt(n.vip_type || n.user_type || 0);
+            if (vt > mainType) mainType = vt;
+            if (exp > bestExpire) bestExpire = exp;
+          }
+        }
+        var conceptActive = active != null;
+        var paid = conceptActive && (active.is_paid_vip === true || asInt(active.is_paid_vip) === 1 || asInt(active.is_vip) > 0);
+        session.isMember = conceptActive || mainType > 0;
+        session.vipType = conceptActive ? (paid ? '2' : '1') : String(mainType > 0 ? mainType : 0);
+        session.membershipLabel = conceptActive ? (paid ? '概念版 VIP' : '概念版 VIP（赠送）') : (mainType > 0 ? 'VIP 会员' : '普通用户');
+        session.expireAtMs = bestExpire > 0 ? bestExpire : null;
+      }
+    } catch (e) {}
+    return session;
+  }
+
+  function sessionOut(session) {
+    var out = { userId: session.userid };
+    if (session.nickname) out.nickname = session.nickname;
+    if (session.avatar) out.avatarUrl = session.avatar;
+    if (session.vipType != null) out.vipType = String(session.vipType);
+    if (session.membershipLabel) out.membershipLabel = session.membershipLabel;
+    if (typeof session.isMember === 'boolean') out.isMember = session.isMember;
+    if (typeof session.expireAtMs === 'number') out.expireAtMs = session.expireAtMs;
+    out.credentials = {
+      token: session.token, userid: session.userid, nickname: session.nickname || '',
+      avatar: session.avatar || '', dfid: session.dfid || '',
+      mid: session.mid || '', vipType: session.vipType ?? null,
+      membershipLabel: session.membershipLabel || '', isMember: session.isMember ?? null,
+      expireAtMs: session.expireAtMs ?? null
+    };
+    return out;
+  }
+
+  async function youthPost(path, token, userid, extra) {
+    var dev = await loadDevice();
+    var midDec = BigInt('0x' + host.crypto.md5(dev.mid)).toString();
+    var clienttime = unixNow();
+    var params = extend({
+      dfid: dev.dfid, mid: midDec, uuid: '-', appid: APP_ID, clientver: CLIENT_VER,
+      clienttime: clienttime, token: token, userid: userid
+    }, extra || {});
+    params.signature = await signSorted(ANDROID_SALT, params);
+    var json = await requestJson(GW + path, {
+      method: 'POST', query: params,
+      headers: {
+        'User-Agent': UA_PLAY, 'content-type': 'application/x-www-form-urlencoded',
+        'Cookie': 'token=' + token + '; userid=' + userid + '; dfid=' + dev.dfid + '; KUGOU_API_MID=' + midDec,
+        'dfid': dev.dfid, 'mid': midDec, 'clienttime': String(clienttime),
+        'kg-rc': '1', 'kg-thash': '5d816a0', 'kg-rec': '1', 'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F'
+      },
+      body: '', timeout: 12000
+    }, '领取 VIP');
+    var code = asInt(json && json.error_code);
+    if (asInt(json && json.status) !== 1 || code !== 0) {
+      var msg = code === 131001 ? '今天已经领取过了' : code === 20028 ? '当前账号风控，请前往酷狗概念版手机端领取' : (code === 51002 || code === 20018) ? '领取接口未识别登录状态（' + code + '）' : (asText(json && (json.error_msg || json.msg)) || '领取 VIP 失败（' + code + '）');
+      throw new Error(msg);
+    }
+    return json;
+  }
+
+  async function claimDailyVip() {
+    var s = await requireSession();
+    var beijing = new Date(Date.now() + 8 * 3600 * 1000);
+    var day = beijing.getUTCFullYear() + '-' + String(beijing.getUTCMonth() + 1).padStart(2, '0') + '-' + String(beijing.getUTCDate()).padStart(2, '0');
+    await youthPost('/youth/v1/recharge/receive_vip_listen_song', s.token, s.userid, { source_id: 90139, receive_day: day });
+    try {
+      await youthPost('/youth/v1/listen_song/upgrade_vip_reward', s.token, s.userid, { kugouid: asInt(s.userid), ad_type: 1 });
+      return { success: true, upgraded: true, message: '领取并升级成功，获得 1 天概念版 VIP' };
+    } catch (e) {
+      return { success: true, upgraded: false, message: '畅听 VIP 已领取，概念版升级失败：' + (e && e.message ? e.message : String(e)) };
+    }
+  }
+
+  async function refreshSession() {
+    var s = await requireSession();
+    var dev = await loadDevice();
+    var now = Date.now();
+    try {
+      var p3 = await aesHex(JSON.stringify({ clienttime: Math.floor(now / 1000), token: s.token }), LOGIN_KEY, LOGIN_IV);
+      var randomKey = (await randomDeviceString(16)).toLowerCase();
+      var newKey = await host.crypto.md5(randomKey);
+      var sessionEnc = await host.crypto.aes.encrypt('{}', newKey, { iv: newKey.substring(newKey.length - 16), output: 'hex' });
+      var pk = await host.crypto.rsa.encrypt(JSON.stringify({ clienttime_ms: now, key: randomKey }), RSA_LITE_MODULUS, { padding: 'none', output: 'hex' });
+      var body = {
+        dfid: dev.dfid, p3: p3, plat: 1, t1: await liteT1(now), t2: await liteT2(dev, now),
+        t3: 'MCwwLDAsMCwwLDAsMCwwLDA=', pk: pk, params: sessionEnc,
+        userid: asInt(s.userid), clienttime_ms: now, dev: devOf(dev)
+      };
+      var query = { dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID, clientver: CLIENT_VER, clienttime: Math.floor(now / 1000) };
+      var payload = JSON.stringify(body);
+      query.signature = await host.crypto.md5(ANDROID_SALT + sortedParams(query) + payload + ANDROID_SALT);
+      var json = await requestJson(LOGIN_ANDROID_HOST + '/v5/login_by_token', {
+        method: 'POST', query: query,
+        headers: { 'User-Agent': UA_ANDROID, dfid: dev.dfid, mid: dev.mid, clienttime: String(Math.floor(now / 1000)) },
+        body: payload, timeout: 12000
+      }, '续期');
+      if (asInt(json && json.status) === 1 && json.data) {
+        var data = json.data;
+        var nextToken = asText(data.token);
+        if (asText(data.secu_params)) {
+          try {
+            var plain = await aesDecText(asText(data.secu_params), newKey, newKey.substring(newKey.length - 16));
+            var parsed = JSON.parse(plain);
+            nextToken = asText(parsed.token);
+            if (asText(parsed.userid)) s.userid = asText(parsed.userid);
+          } catch (e) { nextToken = plain.trim(); }
+        }
+        if (nextToken) s.token = nextToken;
+      }
+    } catch (e) {}
+    await refreshVipIntoSession(s);
+    try { await host.secrets.set('session', JSON.stringify(s)); } catch (e) {}
+    return sessionOut(s);
+  }
+
   // ---------- 扫码登录 ----------
 
   function getLoginMethods() {
-    return [{ id: 'qr', label: '扫码登录', kind: 'qr' }];
+    return [{ id: 'qr', label: '扫码登录', kind: 'qr' }, { id: 'sms', label: '短信登录', kind: 'sms' }];
   }
 
   async function qrQuery(dev, extra) {
@@ -1995,6 +2294,10 @@ module.exports.activate = function (host) {
         getLoginMethods: getLoginMethods,
         createQrLogin: createQrLogin,
         pollQrLogin: pollQrLogin,
+        sendSmsCode: sendSmsCode,
+        smsLogin: smsLogin,
+        refreshSession: refreshSession,
+        claimDailyVip: claimDailyVip,
         restoreSession: restoreSession,
         logout: logout
       },
