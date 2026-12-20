@@ -17,6 +17,12 @@ module.exports.activate = function (host) {
   var LYRIC_SEARCH = 'https://krcs.kugou.com/search';
   var LYRIC_DOWNLOAD = 'https://lyrics.kugou.com/download';
   var REGISTER_DEV = 'https://userservice.kugou.com/risk/v3/r_register_dev';
+  var SRC_APP_ID = 2919;
+  var CONCEPT_APP_ID = 3116;
+  var CONCEPT_CLIENT_VER = 11440;
+  var WEB_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
+  var UA_WEB = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148';
+  var LOGIN_USER_HOST = 'https://login-user.kugou.com';
   var RSA_LITE_MODULUS = 'C40A2D0DA76511F3BB1CC2BBD3AFBD8BEA83B4D6B05B6C13EB8920C53F1AF7679B32BA0D0EDB843240EF1B836EFED3EE240734C14C1399FD6594D16AF22F52525D14D72E0155C6DCC8638D4F7BB94F3A0B1F4C29F991972F2A160A25EB0A9E724336BE7F69BBD319FFAB1C6DD8470B021DC434F3FABA89F4A2A01B33BDBDD08B';
   var KRC_KEY = [0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69];
   var TRACKER_KEY_SALT = '185672dd44712f60bb1736df5a377e82';
@@ -315,6 +321,111 @@ module.exports.activate = function (host) {
     try {
       host.storage.remove('playauth.v1');
     } catch (e) {}
+  }
+
+  // ---------- 扫码登录 ----------
+
+  function getLoginMethods() {
+    return [{ id: 'qr', label: '扫码登录', kind: 'qr' }];
+  }
+
+  async function qrQuery(dev, extra) {
+    var query = extend({
+      dfid: dev.dfid,
+      mid: dev.mid,
+      uuid: '-',
+      clientver: CONCEPT_CLIENT_VER,
+      clienttime: unixNow()
+    }, extra || {});
+    query.signature = await signSorted(WEB_SALT, query);
+    return query;
+  }
+
+  async function createQrLogin() {
+    var dev = await loadDevice();
+    var params = await qrQuery(dev, {
+      appid: 1014,
+      type: 1,
+      plat: 4,
+      qrcode_txt: 'https://h5.kugou.com/apps/loginQRCode/html/index.html?appid=' + CONCEPT_APP_ID + '&',
+      srcappid: SRC_APP_ID
+    });
+    var json = await requestJson(LOGIN_USER_HOST + '/v2/qrcode', {
+      query: params,
+      headers: { 'User-Agent': UA_WEB },
+      timeout: 12000
+    }, '二维码生成');
+    var data = json && json.data;
+    var key = data && typeof data === 'object' ? asText(data.qrcode) : '';
+    if (!key) throw new Error('二维码生成失败');
+    var image = data && typeof data === 'object' ? asText(data.qrcode_img) : '';
+    var out = {
+      qrId: key,
+      message: '请使用酷狗 App 扫码登录',
+      expiresInMs: 180000,
+      pollIntervalMs: 2500
+    };
+    if (image) {
+      if (image.indexOf('data:image/') === 0) out.imageDataUrl = image;
+      else if (/^https?:\/\//.test(image)) out.imageUrl = image;
+      else out.imageDataUrl = 'data:image/png;base64,' + image;
+    }
+    return out;
+  }
+
+  async function pollQrLogin(qrId) {
+    var key = asText(qrId);
+    if (!key) throw new Error('二维码票据为空');
+    var dev = await loadDevice();
+    var params = await qrQuery(dev, {
+      plat: 4,
+      appid: CONCEPT_APP_ID,
+      srcappid: SRC_APP_ID,
+      qrcode: key
+    });
+    var json = await requestJson(LOGIN_USER_HOST + '/v2/get_userinfo_qrcode', {
+      query: params,
+      headers: { 'User-Agent': UA_WEB },
+      timeout: 12000
+    }, '扫码状态查询');
+    var data = json && json.data;
+    if (!data || typeof data !== 'object') return { status: 'pending' };
+    var status = asInt(data.status);
+    if (status === 0) return { status: 'expired', message: '二维码已过期' };
+    if (status === 1) return { status: 'pending' };
+    if (status === 2) return { status: 'scanned', message: '已扫码，请在手机上确认登录' };
+    if (status !== 4) return { status: 'pending' };
+    var token = asText(data.token);
+    var userid = asText(data.userid);
+    if (!token || !userid) return { status: 'pending' };
+    var nickname = asText(data.nickname);
+    var avatar = asText(data.pic);
+    sessionCache = {
+      token: token,
+      userid: userid,
+      nickname: nickname,
+      avatar: avatar,
+      vipType: null,
+      membershipLabel: '',
+      isMember: null,
+      expireAtMs: null
+    };
+    try {
+      await host.secrets.set('session', JSON.stringify(sessionCache));
+    } catch (e) {}
+    var credentials = {
+      token: token,
+      userid: userid,
+      nickname: nickname,
+      avatar: avatar,
+      dfid: dev.dfid,
+      mid: dev.mid,
+      registered: dev.registered === true
+    };
+    var out = { userId: userid, credentials: credentials };
+    if (nickname) out.nickname = nickname;
+    if (avatar) out.avatarUrl = avatar;
+    return { status: 'confirmed', session: out };
   }
 
   // ---------- 签名请求 ----------
@@ -1881,6 +1992,9 @@ module.exports.activate = function (host) {
       },
       'lyrics@1': { getLyrics: getLyrics },
       'auth@1': {
+        getLoginMethods: getLoginMethods,
+        createQrLogin: createQrLogin,
+        pollQrLogin: pollQrLogin,
         restoreSession: restoreSession,
         logout: logout
       },

@@ -2,14 +2,20 @@
   "plugin": 1,
   "id": "kesong-kugou",
   "name": "酷狗音乐",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "host": ">=1.3.0 <2.0.0",
   "main": "index.js",
   "author": "可颂",
   "description": "可颂官方酷狗音乐插件：搜索、取流、歌词、账号歌单与每日推荐 / 私人 FM。",
   "homepage": "https://github.com/YDGG123/kesong",
-  "permissions": ["net", "storage", "secrets"],
-  "secrets": ["session"],
+  "permissions": [
+    "net",
+    "storage",
+    "secrets"
+  ],
+  "secrets": [
+    "session"
+  ],
   "hosts": [
     "gateway.kugou.com",
     "complexsearch.kugou.com",
