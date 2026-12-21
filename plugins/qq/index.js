@@ -1,8 +1,9 @@
 'use strict';
 
 // 可颂官方插件：QQ 音乐（搜索 / 取流 / 歌词 / 账号资料库与云端写入）。
-// 扫码登录与账号接口按 yakult-green-tea/qq-music-api（MIT，原作者 Rain120）的协议实现移植，
-// 只保留可颂需要的微信扫码、手机 QQ 扫码、资料库读写，不依赖外部服务。
+// 扫码登录与账号接口按 yakult-green-tea/qq-music-api（MIT，原作者 Rain120）的协议实现移植；
+// 手机号验证码登录的接口流程与错误码参考 L-1124/QQMusicApi（GPL-3.0）与 SoundIsle（GPL-3.0），
+// 由本插件独立实现，不依赖外部服务。来源与许可证说明见仓库 docs/QQ_LOGIN_SOURCES.md。
 module.exports.activate = function (host) {
   var SOURCE_ID = 'qq';
   var UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Mobile/15E148 Safari/604.1';
@@ -511,7 +512,7 @@ module.exports.activate = function (host) {
     return extend(comm, overrides || {});
   }
 
-  async function callMusicuRaw(moduleName, method, param, credential, overrides, timeout) {
+  async function callMusicuEnvelope(moduleName, method, param, credential, overrides, timeout) {
     var device = await ensureDevice();
     if (!device.qimei || !device.qimei36) await ensureQimei(device, false);
     var headers = { 'User-Agent': 'QQMusic ' + ANDROID_VERSION + '(android ' + device.osRelease + ')' };
@@ -536,13 +537,22 @@ module.exports.activate = function (host) {
     var globalCode = intOrNull(json.code);
     var item = json.req_0 && typeof json.req_0 === 'object' ? json.req_0 : null;
     var code = item ? intOrNull(item.code) : null;
-    if (globalCode !== 0 || !item || code !== 0 || !item.data) {
-      var err = qqError('QQ 音乐接口返回失败（' + (code != null ? code : (globalCode != null ? globalCode : '未知')) + '）',
+    if (globalCode !== 0 || !item) {
+      throw qqError('QQ 音乐接口返回失败（' + (code != null ? code : (globalCode != null ? globalCode : '未知')) + '）',
         code != null ? code : globalCode, globalCode);
+    }
+    return { code: code, globalCode: globalCode, data: item.data, item: item, text: text };
+  }
+
+  async function callMusicuRaw(moduleName, method, param, credential, overrides, timeout) {
+    var env = await callMusicuEnvelope(moduleName, method, param, credential, overrides, timeout);
+    if (env.code !== 0 || !env.data) {
+      var err = qqError('QQ 音乐接口返回失败（' + (env.code != null ? env.code : (env.globalCode != null ? env.globalCode : '未知')) + '）',
+        env.code != null ? env.code : env.globalCode, env.globalCode);
       if (isCredentialRejected(err)) throw authRequired(err.qqCode, err.qqGlobal);
       throw err;
     }
-    return { data: item.data, text: text };
+    return { data: env.data, text: env.text };
   }
 
   async function callMusicu(moduleName, method, param, credential, overrides, timeout) {
@@ -794,8 +804,136 @@ module.exports.activate = function (host) {
   function getLoginMethods() {
     return [
       { id: 'wechat', label: '微信扫码', kind: 'qr' },
-      { id: 'qq', label: '手机 QQ 扫码', kind: 'qr' }
+      { id: 'qq', label: '手机 QQ 扫码', kind: 'qr' },
+      { id: 'sms', label: '手机号验证码', kind: 'sms' }
     ];
+  }
+
+  // ---------- 手机号验证码登录 ----------
+
+  function normalizePhone(phone) {
+    var digits = asText(phone).replace(/\s+/g, '');
+    if (!/^1\d{10}$/.test(digits)) throw new Error('请输入正确的 11 位手机号');
+    return digits;
+  }
+
+  function normalizeSmsCode(code) {
+    var digits = asText(code).replace(/\s+/g, '');
+    if (!/^\d{4,8}$/.test(digits)) throw new Error('请输入短信中的验证码');
+    return digits;
+  }
+
+  /// 只接受腾讯官方 HTTPS 安全验证页，避免插件把宿主跳到任意地址。
+  function trustedCaptchaUrl(raw) {
+    var text = asText(raw).trim();
+    if (!text || text.length > 2048) return null;
+    if (text.indexOf('//') === 0) text = 'https:' + text;
+    if (/^http:\/\//i.test(text)) text = 'https://' + text.slice(7);
+    var m = /^https:\/\/([^\/?#]+)(?:[\/?#]|$)/i.exec(text);
+    if (!m) return null;
+    var authority = m[1].toLowerCase();
+    if (authority.indexOf('@') >= 0) return null;
+    var host = authority;
+    var colon = authority.lastIndexOf(':');
+    if (colon >= 0) {
+      host = authority.slice(0, colon);
+      var port = authority.slice(colon + 1);
+      if (port !== '443') return null;
+    }
+    var trusted = host === 'qq.com' || host.slice(-7) === '.qq.com' ||
+      host === 'tencent.com' || host.slice(-12) === '.tencent.com';
+    return trusted ? text : null;
+  }
+
+  function smsErrorText(code) {
+    switch (code) {
+      case 1000:
+      case 104400:
+      case 104401:
+        return '登录已失效，请重新获取验证码';
+      case 20261:
+        return '登录参数错误，请检查手机号后重试';
+      case 20271:
+        return '验证码错误或已过期，请检查后重试';
+      case 20272:
+      case 20274:
+        return '这个手机号还没有正确绑定 QQ 音乐账号，请先在官方客户端完成绑定';
+      case 20277:
+      case 20278:
+      case 20450:
+        return 'QQ 音乐暂不允许该账号登录，请前往官方客户端检查账号状态';
+      case 20279:
+        return 'QQ 音乐登录设备已达上限，请在官方客户端管理设备';
+      case 104604:
+        return '操作过于频繁，请稍后重试';
+      case 2001:
+      case 20276:
+        return 'QQ 音乐要求安全验证，请重新获取验证码并完成官方验证';
+      default:
+        return '登录失败（错误码 ' + (code == null ? '未知' : code) + '），请稍后重试';
+    }
+  }
+
+  async function sendSmsCode(phone) {
+    var normalized = normalizePhone(phone);
+    var env = await callMusicuEnvelope(
+      'music.login.LoginServer',
+      'SendPhoneAuthCode',
+      { tmeAppid: 'qqmusic', areaCode: '86', phoneNo: normalized },
+      null,
+      { tmeLoginMethod: 3 },
+      15000
+    );
+    var code = intOrNull(env.code);
+    if (code === 0) return { retryAfterMs: 60000 };
+    if (code === 20276) {
+      var data = env.data && typeof env.data === 'object' ? env.data : null;
+      var captchaUrl = trustedCaptchaUrl(data && data.securityURL);
+      if (!captchaUrl) {
+        throw new Error('触发腾讯安全验证，但没拿到官方验证页面，请改用扫码登录');
+      }
+      return { captchaUrl: captchaUrl };
+    }
+    if (code === 100001 || code === 104604) {
+      throw new Error('操作过于频繁，请稍后再试');
+    }
+    if (code === 20261) {
+      throw new Error('手机号格式有误，请检查后重试');
+    }
+    throw new Error('获取验证码失败（错误码 ' + (code == null ? '未知' : code) + '），请稍后再试');
+  }
+
+  async function smsLogin(phone, code) {
+    var normalized = normalizePhone(phone);
+    var smsCode = normalizeSmsCode(code);
+    var raw;
+    try {
+      raw = await callMusicuRaw(
+        'music.login.LoginServer',
+        'Login',
+        { code: smsCode, loginMode: 1, phoneNo: normalized },
+        null,
+        { tmeLoginMethod: 3, tmeLoginType: 0 },
+        18000
+      );
+    } catch (e) {
+      var errCode = intOrNull(e && e.qqCode);
+      if (errCode != null && errCode !== 0) throw new Error(smsErrorText(errCode));
+      throw e;
+    }
+    var data = raw.data && typeof raw.data === 'object' ? raw.data : {};
+    var bizCode = intOrNull(data.code);
+    if (bizCode !== null && bizCode !== 0) throw new Error(smsErrorText(bizCode));
+    var credential;
+    try {
+      var key = asText(data.musickey);
+      var defaultType = key.indexOf('W_X') === 0 ? 1 : 2;
+      credential = normalizeCredential(data, defaultType, raw.text);
+    } catch (e) {
+      throw new Error('QQ 音乐没有返回有效登录凭证，请确认手机号已绑定 QQ 音乐账号');
+    }
+    var session = await finalizeLogin(credential);
+    return sessionOut(session);
   }
 
   async function createWechatQr() {
@@ -1051,7 +1189,7 @@ module.exports.activate = function (host) {
     if (!session.device) session.device = await prepareDeviceSoft();
     deviceCache = session.device;
     if (!asText(session.credential.refresh_key) && !asText(session.credential.refresh_token)) {
-      throw new Error('当前 QQ 音乐登录不支持续期，请重新扫码登录');
+      throw new Error('当前 QQ 音乐登录不支持续期，请重新登录');
     }
     var fresh;
     try {
@@ -1926,6 +2064,8 @@ module.exports.activate = function (host) {
       'lyrics@1': { getLyrics: getLyrics },
       'auth@1': {
         getLoginMethods: getLoginMethods,
+        sendSmsCode: sendSmsCode,
+        smsLogin: smsLogin,
         createQrLogin: createQrLogin,
         pollQrLogin: pollQrLogin,
         cancelLogin: cancelLogin,

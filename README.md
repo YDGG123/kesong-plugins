@@ -8,6 +8,7 @@
 index.json              # 客户端添加的插件源地址（HTTPS 原始文件链接）
 plugins/<plugin-id>/    # 各官方插件源码（plugin.json / index.js / locales / kesong.sig.json）
 docs/SIGNING.md         # 签名与发布流程
+docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录来源与许可证说明
 ```
 
 ## 插件源索引
@@ -27,7 +28,7 @@ docs/SIGNING.md         # 签名与发布流程
 | 插件 id | 来源 id | 能力 |
 |---|---|---|
 | `kesong-kuwo` | `kuwo` | 搜索、取流、歌词 |
-| `kesong-qq` | `qq` | 搜索、vkey 取流、歌词 |
+| `kesong-qq` | `qq` | 搜索、vkey 取流、歌词、`auth@1`、`library@1`、`mutations@1` |
 | `kesong-vkeys` | `vkeys` | QQ 音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-haitang` | `haitang` | 酷我音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-kugou` | `kugou` | 搜索、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
@@ -35,6 +36,10 @@ docs/SIGNING.md         # 签名与发布流程
 > 待发布：`index.json` 里的下载地址按 `YDGG123/kesong-plugins` 仓库 `plugins-v1.0.0` Release 填写，对应 `.mplugin` 与 `sha256` 已在本地产出并校验；正式发布该仓库与 Release 前，这些地址尚不可下载。
 
 每个条目包含 `id`、`version`、`url`、`sha256`，可选 `mirrors`、`updateURL`、`name`、`author`、`description`。`url` / `mirrors` / `updateURL` 均必须是 HTTPS。
+
+## 来源与许可
+
+QQ 音乐插件中微信扫码、手机 QQ 扫码与手机号验证码登录的参考来源、使用范围与许可证说明见 [docs/QQ_LOGIN_SOURCES.md](docs/QQ_LOGIN_SOURCES.md)。
 
 ## 签名
 
