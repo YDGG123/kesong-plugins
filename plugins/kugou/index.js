@@ -327,7 +327,9 @@ module.exports.activate = function (host) {
   var LOGIN_MAC = '02:00:00:00:00:00';
   var LOGIN_GIT = '5f0b7c4';
   var LOGIN_RETRY_HOST = 'https://loginserviceretry.kugou.com';
-  var LOGIN_ANDROID_HOST = 'http://login.user.kugou.com';
+  // 短信发送与会话续期统一走 HTTPS：login.user.kugou.com 仅有明文 HTTP（HTTPS 证书域名不匹配），
+  // 宿主拒绝非 HTTPS 请求；loginserviceretry.kugou.com 提供同一套登录接口且证书正常。
+  var LOGIN_ANDROID_HOST = 'https://loginserviceretry.kugou.com';
 
   async function aesHex(data, key, iv) {
     return await host.crypto.aes.encrypt(data, key, { iv: iv, output: 'hex' });
