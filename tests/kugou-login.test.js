@@ -54,6 +54,7 @@ function loadPlugin() {
     riskInfo: { status: 1, data: { v_type: 23, txappid: '197787253' } },
     riskSubmit: { status: 1 },
     verify: { status: 1, data: { token: 'token-after-sms', userid: '4242', nickname: '测试用户' } },
+    verifySeq: [],
   };
   let lastRegisterPayload = replies.register;
   const ui = {
@@ -94,7 +95,8 @@ function loadPlugin() {
           return response(replies.riskSubmit);
         }
         if (String(url).includes('/v7/login_by_verifycode')) {
-          return response(replies.verify);
+          const payload = replies.verifySeq.length ? replies.verifySeq.shift() : replies.verify;
+          return response(payload);
         }
         if (String(url).includes('/v5/login_by_token')) {
           return response({ status: 0, error_code: 20010 });
@@ -358,4 +360,42 @@ test('短信登录与会话续期全部使用 HTTPS，短信登录成功后返�
 
 test('酷狗插件源码不包含明文 HTTP 接口地址', () => {
   assert.equal(/['"]http:\/\//i.test(pluginCode), false);
+});
+test('短信登录返回 34175 多账号时列出账号，选定后带 userid 重试成功', async () => {
+  const { auth, requests, replies } = loadPlugin();
+  replies.verifySeq = [
+    {
+      status: 0,
+      error_code: 34175,
+      data: {
+        info_list: [
+          { userid: '1001', nickname: '小可', p_grade: 8, pic: 'https://img.example.com/a.png' },
+          { userid: 1002, nick_name: '小颂', p_grade: 0 },
+        ],
+      },
+    },
+    { status: 1, data: { token: 'token-picked', userid: '1002', nickname: '小颂' } },
+  ];
+  const selection = await auth.smsLogin('13800138000', '123456');
+  assert.equal(selection.selectionRequired, true);
+  assert.deepEqual(selection.accounts, [
+    { userId: '1001', nickname: '小可', avatarUrl: 'https://img.example.com/a.png', level: 8 },
+    { userId: '1002', nickname: '小颂' },
+  ]);
+  const session = await auth.smsLogin('13800138000', '123456', '1002');
+  assert.equal(session.userId, '1002');
+  assert.equal(session.credentials.token, 'token-picked');
+  const verifyReqs = requests.filter((r) => r.url.includes('/v7/login_by_verifycode'));
+  assert.equal(verifyReqs.length, 2);
+  assert.equal('userid' in JSON.parse(verifyReqs[0].options.body), false);
+  assert.equal(JSON.parse(verifyReqs[1].options.body).userid, '1002');
+});
+
+test('短信登录 34175 但缺少账号列表时给出明确提示', async () => {
+  const { auth, replies } = loadPlugin();
+  replies.verify = { status: 0, error_code: 34175, data: {} };
+  await assert.rejects(
+    () => auth.smsLogin('13800138000', '123456'),
+    (err) => /多个酷狗账号/.test(err.message) && /扫码登录/.test(err.message),
+  );
 });

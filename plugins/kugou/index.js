@@ -635,9 +635,10 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
     }
   }
 
-  async function smsLogin(mobile, code) {
+  async function smsLogin(mobile, code, selectedUserId) {
     var phone = asText(mobile).replace(/\s+/g, '');
     var verify = asText(code);
+    var pickUser = asText(selectedUserId);
     if (!phone || !verify) throw new Error('请输入手机号和验证码');
     var dateTime = Date.now();
     var randomKey = await randomDeviceString(16);
@@ -661,6 +662,7 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
       key: await loginSaltKey(dateTime, CLIENT_VER), pk: String(pk).toUpperCase(),
       params: encrypted, dfid: dev.dfid, dev: await devOf(dev), gitversion: LOGIN_GIT
     };
+    if (pickUser) body.userid = pickUser;
     var query = {
       dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID,
       clientver: CLIENT_VER, clienttime: unixNow()
@@ -674,13 +676,38 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
     }, '短信登录');
     var data = json && json.data;
     var accounts = data && Array.isArray(data.info_list) ? data.info_list : [];
+    // 酷狗对绑定多个账号的手机号会返回 errcode=34175 加 data.info_list：
+    // 先让宿主弹出账号选择，用户选定后带 userid 重新提交同一验证码（与 1.0.2 正式版一致）。
+    if (!pickUser && accounts.length > 0) {
+      var choices = [];
+      for (var ai = 0; ai < accounts.length; ai++) {
+        var item = accounts[ai];
+        if (!item || typeof item !== 'object') continue;
+        var choiceId = asText(item.userid);
+        if (!choiceId) continue;
+        var choice = {
+          userId: choiceId,
+          nickname: firstText([item.nickname, item.nick_name]) || '未命名用户'
+        };
+        var choiceAvatar = httpsImage(firstText([item.pic, item.pic_url]));
+        if (choiceAvatar) choice.avatarUrl = choiceAvatar;
+        var choiceLevel = firstPositiveInt([item.p_grade]);
+        if (choiceLevel) choice.level = choiceLevel;
+        choices.push(choice);
+      }
+      if (choices.length > 0) return { selectionRequired: true, accounts: choices };
+    }
     if (asInt(json && json.status) !== 1) {
       var detail = asText(json && (json.error || json.errmsg || json.msg));
       var ec = asText(json && json.error_code);
+      if (ec === '34175' && !detail) {
+        throw new Error('该手机号绑定了多个酷狗账号，请重新选择账号或改用扫码登录');
+      }
       throw new Error('登录失败：' + (detail || (ec ? 'errcode=' + ec : '验证码可能过期或无效')));
     }
-    if (accounts.length > 1) throw new Error('该手机号绑定多个酷狗账号，请改用扫码登录');
-    if (accounts.length === 1) data = extend({}, data, accounts[0]);
+    if (accounts.length === 1 && data && typeof data === 'object') {
+      data = extend({}, data, accounts[0]);
+    }
     var token = asText(data && data.token);
     var userid = asText(data && data.userid);
     if (!token && data && asText(data.secu_params)) {
