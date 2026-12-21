@@ -74,6 +74,31 @@ module.exports.activate = function (host) {
     return Math.floor(Date.now() / 1000);
   }
 
+  // 酷狗官方 RSA/ECB/NoPadding 约定：明文 UTF-8 字节后补零到模数长度（右补零），输出大写 hex。
+  // 不能用宿主 crypto.rsa.encrypt 的 none（标准大端左补零），否则服务端解出乱码并报 20006。
+  async function rsaKugouProof(value) {
+    var raw = JSON.stringify(value);
+    var bytes = await host.codec.utf8.encode(raw);
+    var hex = await host.codec.hex.encode(bytes);
+    var kHex = RSA_LITE_MODULUS.length;
+    if (hex.length > kHex) throw new Error('RSA 明文超过模数长度');
+    var padded = hex + new Array(kHex - hex.length + 1).join('0');
+    var m = BigInt('0x' + padded);
+    var n = BigInt('0x' + RSA_LITE_MODULUS);
+    var e = BigInt(65537);
+    var one = BigInt(1);
+    var c = one;
+    var base = m % n;
+    while (e > BigInt(0)) {
+      if ((e & one) === one) c = (c * base) % n;
+      base = (base * base) % n;
+      e = e >> one;
+    }
+    var out = c.toString(16);
+    while (out.length < kHex) out = '0' + out;
+    return out.toUpperCase();
+  }
+
   function extend(target) {
     for (var i = 1; i < arguments.length; i++) {
       var src = arguments[i];
@@ -393,11 +418,7 @@ module.exports.activate = function (host) {
       realKey,
       { iv: realKey.substring(realKey.length - 16), output: 'hex' }
     );
-    var pk = await host.crypto.rsa.encrypt(
-      JSON.stringify({ clienttime_ms: nowMs, key: randomKey }),
-      RSA_LITE_MODULUS,
-      { padding: 'none', output: 'hex' }
-    );
+    var pk = await rsaKugouProof({ clienttime_ms: nowMs, key: randomKey });
     var body = {
       plat: '1', businessid: 5, clienttime_ms: nowMs,
       pk: String(pk).toUpperCase(), mobile: maskMobile(phone), params: encrypted
@@ -449,11 +470,7 @@ module.exports.activate = function (host) {
     try {
       dev = await ensureDeviceRegistered(null);
     } catch (e) {}
-    var pk = await host.crypto.rsa.encrypt(
-      JSON.stringify({ clienttime_ms: dateTime, key: randomKey }),
-      RSA_LITE_MODULUS,
-      { padding: 'none', output: 'hex' }
-    );
+    var pk = await rsaKugouProof({ clienttime_ms: dateTime, key: randomKey });
     var body = {
       plat: 1, support_multi: 1,
       t1: await liteT1(dateTime), t2: await liteT2(dev, dateTime),
@@ -772,10 +789,7 @@ module.exports.activate = function (host) {
     }
     if (!valid.length) throw new Error('缺少酷狗歌曲 hash，无法同步到账号');
     var clienttime = unixNow();
-    var proof = await host.crypto.rsa.encrypt(
-      JSON.stringify({ clienttime: clienttime, token: s.token }),
-      RSA_LITE_MODULUS, { padding: 'none', output: 'hex' }
-    );
+    var proof = await rsaKugouProof({ clienttime: clienttime, token: s.token });
     await relationPost('/v1/edit_list_items', {
       userid: asInt(s.userid) || 0, source: 3, label: 'song', items: valid,
       action: add ? 'add' : 'delete', p: proof
@@ -800,10 +814,7 @@ module.exports.activate = function (host) {
     var seen = {};
     for (var page = 1; page <= 20; page++) {
       var clienttime = unixNow();
-      var proof = await host.crypto.rsa.encrypt(
-        JSON.stringify({ clienttime: clienttime, token: s.token }),
-        RSA_LITE_MODULUS, { padding: 'none', output: 'hex' }
-      );
+      var proof = await rsaKugouProof({ clienttime: clienttime, token: s.token });
       var json = await relationPost('/v2/get_list_items', {
         userid: asInt(s.userid) || 0, source: 3, label: 'song',
         p: proof, page: page, pagesize: 500
@@ -886,7 +897,7 @@ module.exports.activate = function (host) {
       var randomKey = (await randomDeviceString(16)).toLowerCase();
       var newKey = await host.crypto.md5(randomKey);
       var sessionEnc = await host.crypto.aes.encrypt('{}', newKey, { iv: newKey.substring(newKey.length - 16), output: 'hex' });
-      var pk = await host.crypto.rsa.encrypt(JSON.stringify({ clienttime_ms: now, key: randomKey }), RSA_LITE_MODULUS, { padding: 'none', output: 'hex' });
+      var pk = await rsaKugouProof({ clienttime_ms: now, key: randomKey });
       var body = {
         dfid: dev.dfid, p3: p3, plat: 1, t1: await liteT1(now), t2: await liteT2(dev, now),
         t3: 'MCwwLDAsMCwwLDAsMCwwLDA=', pk: pk, params: sessionEnc,

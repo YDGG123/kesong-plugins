@@ -8,6 +8,24 @@ const path = require('node:path');
 
 const pluginPath = path.join(__dirname, '..', 'plugins', 'kugou', 'index.js');
 const pluginCode = fs.readFileSync(pluginPath, 'utf8');
+const RSA_MODULUS = 'C40A2D0DA76511F3BB1CC2BBD3AFBD8BEA83B4D6B05B6C13EB8920C53F1AF7679B32BA0D0EDB843240EF1B836EFED3EE240734C14C1399FD6594D16AF22F52525D14D72E0155C6DCC8638D4F7BB94F3A0B1F4C29F991972F2A160A25EB0A9E724336BE7F69BBD319FFAB1C6DD8470B021DC434F3FABA89F4A2A01B33BDBDD08B';
+
+// 复刻酷狗官方 RSA/ECB/NoPadding：明文后补零到 128 字节，输出大写 hex。
+function kugouRsaExpected(value) {
+  const hex = Buffer.from(JSON.stringify(value), 'utf8').toString('hex');
+  const padded = hex + '0'.repeat(RSA_MODULUS.length - hex.length);
+  const n = BigInt('0x' + RSA_MODULUS);
+  const m = BigInt('0x' + padded);
+  let e = 65537n;
+  let c = 1n;
+  let base = m % n;
+  while (e > 0n) {
+    if ((e & 1n) === 1n) c = (c * base) % n;
+    base = (base * base) % n;
+    e >>= 1n;
+  }
+  return c.toString(16).padStart(RSA_MODULUS.length, '0').toUpperCase();
+}
 
 function response(payload) {
   const text = JSON.stringify(payload);
@@ -90,6 +108,7 @@ function loadPlugin() {
         decode: async (text) => new Uint8Array(Buffer.from(String(text), 'base64')),
       },
       utf8: {
+        encode: async (text) => new Uint8Array(Buffer.from(String(text), 'utf8')),
         decode: async (bytes) => Buffer.from(bytes).toString('utf8'),
       },
     },
@@ -151,6 +170,9 @@ test('短信验证码先注册设备指纹，再用 v8 加密接口发送', asyn
   assert.equal(body.mobile, '138*****000', '外层手机号应脱敏，完整号码只放在加密 params 中');
   assert.equal(typeof body.clienttime_ms, 'number');
   assert.equal(body.pk, body.pk.toUpperCase());
+  assert.equal(body.pk.length, RSA_MODULUS.length);
+  // 宿主 crypto.rsa.encrypt 的 none 是标准左补零，酷狗必须右补零；这里锁死右补零结果防止回退成 20006。
+  assert.equal(body.pk, kugouRsaExpected({ clienttime_ms: body.clienttime_ms, key: 'h'.repeat(16) }));
   assert.match(body.params, /^[0-9a-f]+$/, 'params 应为 AES 密文 hex');
   assert.ok(!req.options.body.includes('13800138000'), '请求明文不应包含完整手机号');
 
@@ -200,6 +222,7 @@ test('短信登录与会话续期全部使用 HTTPS，短信登录成功后返�
   const verifyBody = JSON.parse(verifyReq.options.body);
   assert.equal(verifyBody.mobile, '138*****000', '登录请求外层手机号脱敏与发码一致');
   assert.equal(verifyBody.dfid, 'dfid-server-1');
+  assert.equal(verifyBody.pk, kugouRsaExpected({ clienttime_ms: verifyBody.clienttime_ms, key: 'h'.repeat(16) }), '短信登录 pk 同样必须右补零');
   assert.ok(!verifyReq.options.body.includes('13800138000'), '登录请求明文不应包含完整手机号');
 
   const before = requests.length;
