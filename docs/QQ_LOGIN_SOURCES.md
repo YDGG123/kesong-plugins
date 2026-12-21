@@ -41,7 +41,7 @@
   - `trustedCaptchaUrl` 仅接受腾讯官方 HTTPS 域名（`qq.com`、`tencent.com` 及其子域，端口 443）。
 - 宿主侧：
   - `PluginSmsCodeResult` 解析插件的 `{retryAfterMs, captchaUrl}` 返回，并对 `captchaUrl` 做同样的腾讯官方 HTTPS 域名白名单校验；
-  - `PluginLoginSheet` 在需要安全验证时显示「去安全验证」入口，通过宿主已有的应用内隔离网页弹层（`pluginWebSessionProvider`：iOS 临时 `WKWebsiteDataStore.nonPersistent()` / Android 独立 WebView）打开腾讯官方页面；用户本人完成验证后点「我已完成验证」返回并重新获取验证码，不自动绕过。
+  - `PluginLoginSheet` 在 `sendSmsCode` 返回需要安全验证时自动弹出宿主应用内紧凑隔离网页卡片（`pluginWebSessionProvider` 的 `captchaMode`：iOS 临时 `WKWebsiteDataStore.nonPersistent()` / Android 独立 WebView，不拉系统浏览器，也无手动「已完成」按钮）；原生只读观察验证页顶层跳转到腾讯域名或出现可见的「验证成功 / 验证通过」等状态文案，并接收页面 `window.close()` 完成信号后自动关闭，随后自动重发一次短信验证码；用户取消、超时或打不开时保留「去安全验证」手动入口，仍只加载插件层校验过的腾讯官方 HTTPS `securityURL`，不自动绕过验证。
 - 测试：
   - 插件：`tests/qq-login.test.js`（Node 内置测试运行器，覆盖发码、验证码登录、安全验证、错误码、`loginType` 推断与边界输入）；
   - 宿主：`test/plugin_auth_test.dart`、`test/plugin_login_ui_test.dart`（安全验证地址校验、验证入口、打开失败提示与验证后重试）。
