@@ -156,14 +156,16 @@ test('短信验证码先注册设备指纹，再用 v8 加密接口发送', asyn
   const req = requests[1];
   const url = new URL(req.url);
   assert.equal(url.protocol, 'https:');
-  assert.equal(url.hostname, 'loginserviceretry.kugou.com');
+  assert.equal(url.hostname, 'login-user.kugou.com');
   assert.equal(url.pathname, '/v8/send_mobile_code');
   assert.equal(req.options.method, 'POST');
   assert.equal(req.options.query.dfid, 'dfid-server-1');
   assert.equal(req.options.query.userid, '0');
   assert.equal(req.options.query.token, '');
+  assert.equal(req.options.query.clientver, 11520, '发码必须使用概念版 5.2.2 的 clientver 11520，旧 11440 会返回 20006');
   assert.ok(req.options.query.signature, '发码请求应带签名参数');
   assert.equal(req.options.headers['Content-Type'], 'application/json;charset=utf-8');
+  assert.match(req.options.headers['User-Agent'], /-11520-/, '发码 UA 也应与 11520 客户端版本一致');
   const body = JSON.parse(req.options.body);
   assert.equal(body.plat, '1');
   assert.equal(body.businessid, 5);
@@ -212,6 +214,7 @@ test('短信登录与会话续期全部使用 HTTPS，短信登录成功后返�
   assert.equal(session.userId, '4242');
   assert.equal(session.nickname, '测试用户');
   assert.equal(session.credentials.token, 'token-after-sms');
+  assert.equal(session.credentials.loginClientVer, 11520);
   assert.ok(secrets.get('session'), '登录后应保存会话');
   const regReq = requests.find((r) => r.url.includes('/risk/v3/r_register_dev'));
   assert.ok(regReq, '短信登录前也应确保设备已注册');
@@ -219,9 +222,12 @@ test('短信登录与会话续期全部使用 HTTPS，短信登录成功后返�
   assert.ok(verifyReq, '应调用短信登录接口');
   assert.equal(new URL(verifyReq.url).protocol, 'https:');
   assert.equal(new URL(verifyReq.url).hostname, 'loginserviceretry.kugou.com');
+  assert.equal(verifyReq.options.query.clientver, 11520);
+  assert.match(verifyReq.options.headers['User-Agent'], /-11520-/);
   const verifyBody = JSON.parse(verifyReq.options.body);
   assert.equal(verifyBody.mobile, '138*****000', '登录请求外层手机号脱敏与发码一致');
   assert.equal(verifyBody.dfid, 'dfid-server-1');
+  assert.equal(verifyBody.key, crypto.createHash('md5').update('3116LnT6xpN3khm36zse0QzvmgTZ3waWdRSA11520' + verifyBody.clienttime_ms).digest('hex'), '登录 key 必须与 11520 clientver 配套');
   assert.equal(verifyBody.pk, kugouRsaExpected({ clienttime_ms: verifyBody.clienttime_ms, key: 'h'.repeat(16) }), '短信登录 pk 同样必须右补零');
   assert.ok(!verifyReq.options.body.includes('13800138000'), '登录请求明文不应包含完整手机号');
 
@@ -233,7 +239,16 @@ test('短信登录与会话续期全部使用 HTTPS，短信登录成功后返�
   assert.ok(refreshReq, '刷新会话应调用 login_by_token');
   assert.equal(new URL(refreshReq.url).protocol, 'https:');
   assert.equal(new URL(refreshReq.url).hostname, 'loginserviceretry.kugou.com');
+  assert.equal(refreshReq.options.query.clientver, 11440, '旧扫码会话没有 loginClientVer 时保持 11440 续期');
   assert.equal(refreshReq.options.method, 'POST');
+
+  await auth.restoreSession(session.credentials);
+  const beforeSmsRefresh = requests.length;
+  await auth.refreshSession();
+  const smsRefresh = requests.slice(beforeSmsRefresh).find((r) => r.url.includes('/v5/login_by_token'));
+  assert.ok(smsRefresh, '短信登录的会话也应能续期');
+  assert.equal(smsRefresh.options.query.clientver, 11520, '短信登录签发的会话续期应沿用 11520');
+  assert.match(smsRefresh.options.headers['User-Agent'], /-11520-/);
 });
 
 test('酷狗插件源码不包含明文 HTTP 接口地址', () => {

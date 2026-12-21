@@ -322,6 +322,7 @@ module.exports.activate = function (host) {
       userid: parsed.userid,
       nickname: asText(c.nickname),
       avatar: asText(c.avatar || c.avatarUrl),
+      loginClientVer: c.loginClientVer != null ? asInt(c.loginClientVer) : null,
       vipType: c.vipType != null ? c.vipType : null,
       membershipLabel: asText(c.membershipLabel),
       isMember: typeof c.isMember === 'boolean' ? c.isMember : null,
@@ -351,10 +352,14 @@ module.exports.activate = function (host) {
   var LOGIN_T2_IV = '17a20ae7adae7020';
   var LOGIN_MAC = '02:00:00:00:00:00';
   var LOGIN_GIT = '5f0b7c4';
-  var LOGIN_RETRY_HOST = 'https://loginserviceretry.kugou.com';
-  // 短信发送与会话续期统一走 HTTPS：login.user.kugou.com 仅有明文 HTTP（HTTPS 证书域名不匹配），
-  // 宿主拒绝非 HTTPS 请求；loginserviceretry.kugou.com 提供同一套登录接口且证书正常。
-  var LOGIN_ANDROID_HOST = 'https://loginserviceretry.kugou.com';
+  // 短信发码、短信登录与会话续期统一走 HTTPS（宿主只允许 HTTPS，不需要放开明文请求）：
+// /v8/send_mobile_code 使用 login-user.kugou.com（login.user.kugou.com 的 HTTPS 等价域名）；
+// /v7/login_by_verifycode 与 /v5/login_by_token 仅由 loginserviceretry.kugou.com 提供（login-user 会 404）。
+// 短信链路对齐酷狗概念版 5.2.2（clientver 11520），旧 11440 发码会被服务端拒绝为 20006。
+var LOGIN_SMS_HOST = LOGIN_USER_HOST;
+var LOGIN_SERVICE_HOST = 'https://loginserviceretry.kugou.com';
+var LOGIN_SMS_CLIENT_VER = 11520;
+var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
 
   async function aesHex(data, key, iv) {
     return await host.crypto.aes.encrypt(data, key, { iv: iv, output: 'hex' });
@@ -365,8 +370,8 @@ module.exports.activate = function (host) {
     return await host.crypto.aes.decrypt(bytes, key, { iv: iv, output: 'utf8' });
   }
 
-  async function loginSaltKey(dateTimeMs) {
-    return await host.crypto.md5(APP_ID + ANDROID_SALT + CLIENT_VER + dateTimeMs);
+  async function loginSaltKey(dateTimeMs, clientVer) {
+    return await host.crypto.md5(APP_ID + ANDROID_SALT + (clientVer || CLIENT_VER) + dateTimeMs);
   }
 
   async function guidOf(dev) {
@@ -426,13 +431,13 @@ module.exports.activate = function (host) {
     var bodyText = JSON.stringify(body);
     var query = {
       dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID,
-      clientver: CLIENT_VER, clienttime: nowSec, token: '', userid: '0'
+      clientver: LOGIN_SMS_CLIENT_VER, clienttime: nowSec, token: '', userid: '0'
     };
     query.signature = await signSorted(ANDROID_SALT, query, bodyText);
-    var json = await requestJson(LOGIN_ANDROID_HOST + '/v8/send_mobile_code', {
+    var json = await requestJson(LOGIN_SMS_HOST + '/v8/send_mobile_code', {
       method: 'POST', query: query,
       headers: {
-        'User-Agent': UA_ANDROID,
+        'User-Agent': UA_LOGIN_SMS,
         'Content-Type': 'application/json;charset=utf-8',
         dfid: dev.dfid, mid: dev.mid, clienttime: String(nowSec),
         'kg-rc': '1', 'kg-thash': '5d816a0', 'kg-rec': '1',
@@ -475,18 +480,18 @@ module.exports.activate = function (host) {
       plat: 1, support_multi: 1,
       t1: await liteT1(dateTime), t2: await liteT2(dev, dateTime),
       clienttime_ms: dateTime, mobile: masked,
-      key: await loginSaltKey(dateTime), pk: String(pk).toUpperCase(),
+      key: await loginSaltKey(dateTime, LOGIN_SMS_CLIENT_VER), pk: String(pk).toUpperCase(),
       params: encrypted, dfid: dev.dfid, dev: await devOf(dev), gitversion: LOGIN_GIT
     };
     var query = {
       dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID,
-      clientver: CLIENT_VER, clienttime: unixNow()
+      clientver: LOGIN_SMS_CLIENT_VER, clienttime: unixNow()
     };
     var bodyText = JSON.stringify(body);
     query.signature = await signSorted(ANDROID_SALT, query, bodyText);
-    var json = await requestJson(LOGIN_RETRY_HOST + '/v7/login_by_verifycode', {
+    var json = await requestJson(LOGIN_SERVICE_HOST + '/v7/login_by_verifycode', {
       method: 'POST', query: query,
-      headers: { 'User-Agent': UA_ANDROID, 'support-calm': '1' },
+      headers: { 'User-Agent': UA_LOGIN_SMS, 'support-calm': '1' },
       body: bodyText, timeout: 15000
     }, '短信登录');
     var data = json && json.data;
@@ -518,6 +523,7 @@ module.exports.activate = function (host) {
       token: token, userid: userid, nickname: nickname || '',
       avatar: avatar || '', dfid: dev.dfid, mid: dev.mid,
       registered: dev.registered === true,
+      loginClientVer: LOGIN_SMS_CLIENT_VER,
       vipType: null, membershipLabel: '', isMember: null, expireAtMs: null
     };
     await refreshVipIntoSession(sessionCache);
@@ -742,6 +748,7 @@ module.exports.activate = function (host) {
       token: session.token, userid: session.userid, nickname: session.nickname || '',
       avatar: session.avatar || '', dfid: session.dfid || '',
       mid: session.mid || '', registered: session.registered === true,
+      loginClientVer: session.loginClientVer || null,
       vipType: session.vipType != null ? String(session.vipType) : null,
       membershipLabel: session.membershipLabel || '', isMember: session.isMember ?? null,
       expireAtMs: session.expireAtMs ?? null
@@ -903,12 +910,14 @@ module.exports.activate = function (host) {
         t3: 'MCwwLDAsMCwwLDAsMCwwLDA=', pk: pk, params: sessionEnc,
         userid: asInt(s.userid), clienttime_ms: now, dev: await devOf(dev)
       };
-      var query = { dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID, clientver: CLIENT_VER, clienttime: Math.floor(now / 1000) };
+      var loginClientVer = asInt(s.loginClientVer) || CLIENT_VER;
+      var loginUa = loginClientVer === LOGIN_SMS_CLIENT_VER ? UA_LOGIN_SMS : UA_ANDROID;
+      var query = { dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID, clientver: loginClientVer, clienttime: Math.floor(now / 1000) };
       var payload = JSON.stringify(body);
       query.signature = await host.crypto.md5(ANDROID_SALT + sortedParams(query) + payload + ANDROID_SALT);
-      var json = await requestJson(LOGIN_ANDROID_HOST + '/v5/login_by_token', {
+      var json = await requestJson(LOGIN_SERVICE_HOST + '/v5/login_by_token', {
         method: 'POST', query: query,
-        headers: { 'User-Agent': UA_ANDROID, dfid: dev.dfid, mid: dev.mid, clienttime: String(Math.floor(now / 1000)) },
+        headers: { 'User-Agent': loginUa, dfid: dev.dfid, mid: dev.mid, clienttime: String(Math.floor(now / 1000)) },
         body: payload, timeout: 12000
       }, '续期');
       if (asInt(json && json.status) === 1 && json.data) {
