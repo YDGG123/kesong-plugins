@@ -26,6 +26,8 @@ function loadPlugin() {
   const secrets = new Map();
   const requests = [];
   const replies = {
+    registerFail: false,
+    register: { status: 1, data: { dfid: 'dfid-server-1' } },
     send: { status: 1 },
     verify: { status: 1, data: { token: 'token-after-sms', userid: '4242', nickname: '测试用户' } },
   };
@@ -42,7 +44,11 @@ function loadPlugin() {
         if (!hostname.endsWith('.kugou.com') && hostname !== 'kugou.com') {
           throw new Error('域名未在 hosts 白名单中：' + hostname);
         }
-        if (String(url).includes('/v7/send_mobile_code')) {
+        if (String(url).includes('/risk/v3/r_register_dev')) {
+          if (replies.registerFail) throw new Error('网络连接失败');
+          return response(replies.register);
+        }
+        if (String(url).includes('/v8/send_mobile_code')) {
           return response(replies.send);
         }
         if (String(url).includes('/v7/login_by_verifycode')) {
@@ -64,8 +70,11 @@ function loadPlugin() {
         return new Uint8Array(length).fill(7);
       },
       aes: {
-        encrypt: async () => '0011223344556677',
-        decrypt: async () => '{}',
+        encrypt: async (value, key, opts) => {
+          // 返回 hex 密文；测试只校验结构，解密桩会按注册响应返回。
+          return crypto.createHash('sha256').update(String(value) + String(key) + JSON.stringify(opts || {})).digest('hex');
+        },
+        decrypt: async () => JSON.stringify(replies.register),
       },
       rsa: {
         encrypt: async () => 'A1B2C3D4',
@@ -108,30 +117,70 @@ function loadPlugin() {
   return { auth, requests, replies, secrets, storage };
 }
 
-test('短信验证码发送走 HTTPS 登录接口，不再触发宿主“仅允许 HTTPS 请求”', async () => {
-  const { auth, requests } = loadPlugin();
+test('短信验证码先注册设备指纹，再用 v8 加密接口发送', async () => {
+  const { auth, requests, storage } = loadPlugin();
   const ok = await auth.sendSmsCode('138 0013 8000');
   assert.equal(ok, true);
-  assert.equal(requests.length, 1);
-  const req = requests[0];
+  assert.equal(requests.length, 2);
+
+  const regUrl = new URL(requests[0].url);
+  assert.equal(regUrl.protocol, 'https:');
+  assert.equal(regUrl.hostname, 'userservice.kugou.com');
+  assert.equal(regUrl.pathname, '/risk/v3/r_register_dev');
+  const regBody = requests[0].options;
+  assert.ok(regBody.query.p, '注册应带 RSA p 参数');
+  assert.equal(regBody.query.part, 1);
+  assert.ok(!String(regBody.headers.Cookie || '').includes('token='), '匿名注册不应带登录 Cookie');
+  assert.equal(storage.get('device.v1').dfid, 'dfid-server-1', '应保存服务端下发的 dfid');
+  assert.equal(storage.get('device.v1').registered, true);
+
+  const req = requests[1];
   const url = new URL(req.url);
   assert.equal(url.protocol, 'https:');
   assert.equal(url.hostname, 'loginserviceretry.kugou.com');
-  assert.equal(url.pathname, '/v7/send_mobile_code');
+  assert.equal(url.pathname, '/v8/send_mobile_code');
   assert.equal(req.options.method, 'POST');
-  assert.equal(JSON.parse(req.options.body).mobile, '13800138000');
-  assert.equal(JSON.parse(req.options.body).businessid, 5);
-  assert.ok(req.options.query && req.options.query.signature, '应带签名参数');
+  assert.equal(req.options.query.dfid, 'dfid-server-1');
+  assert.equal(req.options.query.userid, '0');
+  assert.equal(req.options.query.token, '');
+  assert.ok(req.options.query.signature, '发码请求应带签名参数');
+  assert.equal(req.options.headers['Content-Type'], 'application/json;charset=utf-8');
+  const body = JSON.parse(req.options.body);
+  assert.equal(body.plat, '1');
+  assert.equal(body.businessid, 5);
+  assert.equal(body.mobile, '138*****000', '外层手机号应脱敏，完整号码只放在加密 params 中');
+  assert.equal(typeof body.clienttime_ms, 'number');
+  assert.equal(body.pk, body.pk.toUpperCase());
+  assert.match(body.params, /^[0-9a-f]+$/, 'params 应为 AES 密文 hex');
+  assert.ok(!req.options.body.includes('13800138000'), '请求明文不应包含完整手机号');
+
+  await auth.sendSmsCode('13800138000');
+  assert.equal(requests.length, 3, '已登记设备后再次发码不应重复调用设备注册');
+  assert.equal(requests[2].options.query.dfid, 'dfid-server-1');
+});
+
+test('设备注册失败时仍尝试用本地设备发送验证码', async () => {
+  const { auth, requests, replies, storage } = loadPlugin();
+  replies.registerFail = true;
+  await auth.sendSmsCode('13800138000');
+  assert.equal(requests.length, 2);
+  assert.ok(requests[0].url.includes('/risk/v3/r_register_dev'));
+  assert.ok(requests[1].url.includes('/v8/send_mobile_code'));
+  const local = storage.get('device.v1');
+  assert.equal(local.registered, false);
+  assert.equal(requests[1].options.query.dfid, local.dfid);
 });
 
 test('短信验证码发送保留安全验证与错误提示', async () => {
   const { auth, replies } = loadPlugin();
   replies.send = { status: 0, error_code: 20028 };
-  await assert.rejects(() => auth.sendSmsCode('13800138000'), /触发安全验证/);
+  await assert.rejects(() => auth.sendSmsCode('13800138000'), /酷狗风控要求安全验证.*扫码登录/);
+  replies.send = { status: 0, error_code: 20010, data: '手机格式不正确' };
+  await assert.rejects(() => auth.sendSmsCode('13800138000'), /手机格式不正确/);
   replies.send = { status: 0, error_code: 20001, error: '号码格式错误' };
   await assert.rejects(() => auth.sendSmsCode('13800138000'), /号码格式错误/);
   replies.send = { status: 0, error_code: 20002 };
-  await assert.rejects(() => auth.sendSmsCode('13800138000'), /验证码发送失败，号码或频率可能被限制/);
+  await assert.rejects(() => auth.sendSmsCode('13800138000'), /验证码发送失败（20002）/);
   await assert.rejects(() => auth.sendSmsCode('  '), /请输入手机号/);
 });
 
@@ -142,10 +191,16 @@ test('短信登录与会话续期全部使用 HTTPS，短信登录成功后返�
   assert.equal(session.nickname, '测试用户');
   assert.equal(session.credentials.token, 'token-after-sms');
   assert.ok(secrets.get('session'), '登录后应保存会话');
+  const regReq = requests.find((r) => r.url.includes('/risk/v3/r_register_dev'));
+  assert.ok(regReq, '短信登录前也应确保设备已注册');
   const verifyReq = requests.find((r) => r.url.includes('/v7/login_by_verifycode'));
   assert.ok(verifyReq, '应调用短信登录接口');
   assert.equal(new URL(verifyReq.url).protocol, 'https:');
   assert.equal(new URL(verifyReq.url).hostname, 'loginserviceretry.kugou.com');
+  const verifyBody = JSON.parse(verifyReq.options.body);
+  assert.equal(verifyBody.mobile, '138*****000', '登录请求外层手机号脱敏与发码一致');
+  assert.equal(verifyBody.dfid, 'dfid-server-1');
+  assert.ok(!verifyReq.options.body.includes('13800138000'), '登录请求明文不应包含完整手机号');
 
   const before = requests.length;
   await auth.restoreSession({ token: 'old-token', userid: '4242', dfid: 'dfid-1', mid: 'mid-1', registered: true });

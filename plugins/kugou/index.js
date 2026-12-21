@@ -363,27 +363,70 @@ module.exports.activate = function (host) {
     return await aesHex(text, LOGIN_T2_KEY, LOGIN_T2_IV);
   }
 
+  function maskMobile(phone) {
+    var digits = asText(phone).replace(/^\+/, '');
+    if (digits.length === 11 && /^\d{11}$/.test(digits)) {
+      return digits.substring(0, 3) + '*****' + digits.substring(8);
+    }
+    if (digits.length > 4) {
+      return digits.substring(0, 2) + '*****' + digits.substring(digits.length - 1);
+    }
+    return digits;
+  }
+
   async function sendSmsCode(mobile) {
     var phone = asText(mobile).replace(/\s+/g, '');
     if (!phone) throw new Error('请输入手机号');
-    var body = { businessid: 5, mobile: phone, plat: 3 };
+    // 发码前先匿名登记设备指纹，拿服务端签发的 dfid；缺设备指纹的新设备很容易被风控返回 20028。
+    var dev;
+    try {
+      dev = await ensureDeviceRegistered(null);
+    } catch (e) {
+      dev = await loadDevice();
+    }
+    var nowMs = Date.now();
+    var nowSec = Math.floor(nowMs / 1000);
+    var randomKey = (await randomDeviceString(16)).toLowerCase();
+    var realKey = await host.crypto.md5(randomKey);
+    var encrypted = await host.crypto.aes.encrypt(
+      JSON.stringify({ mobile: phone }),
+      realKey,
+      { iv: realKey.substring(realKey.length - 16), output: 'hex' }
+    );
+    var pk = await host.crypto.rsa.encrypt(
+      JSON.stringify({ clienttime_ms: nowMs, key: randomKey }),
+      RSA_LITE_MODULUS,
+      { padding: 'none', output: 'hex' }
+    );
+    var body = {
+      plat: '1', businessid: 5, clienttime_ms: nowMs,
+      pk: String(pk).toUpperCase(), mobile: maskMobile(phone), params: encrypted
+    };
     var bodyText = JSON.stringify(body);
-    var dev = await loadDevice();
     var query = {
       dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID,
-      clientver: CLIENT_VER, clienttime: unixNow()
+      clientver: CLIENT_VER, clienttime: nowSec, token: '', userid: '0'
     };
     query.signature = await signSorted(ANDROID_SALT, query, bodyText);
-    var json = await requestJson(LOGIN_ANDROID_HOST + '/v7/send_mobile_code', {
-      method: 'POST', query: query, headers: { 'User-Agent': UA_ANDROID },
+    var json = await requestJson(LOGIN_ANDROID_HOST + '/v8/send_mobile_code', {
+      method: 'POST', query: query,
+      headers: {
+        'User-Agent': UA_ANDROID,
+        'Content-Type': 'application/json;charset=utf-8',
+        dfid: dev.dfid, mid: dev.mid, clienttime: String(nowSec),
+        'kg-rc': '1', 'kg-thash': '5d816a0', 'kg-rec': '1',
+        'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F'
+      },
       body: bodyText, timeout: 12000
     }, '验证码发送');
     var status = asInt(json && json.status);
     var errorCode = asInt(json && json.error_code);
     if (status !== 1) {
-      if (errorCode === 20028) throw new Error('触发安全验证，请改用扫码登录');
-      var msg = asText(json && (json.error || json.msg));
-      throw new Error(msg || '验证码发送失败，号码或频率可能被限制');
+      if (errorCode === 20028) {
+        throw new Error('酷狗风控要求安全验证，短信接口未返回可打开的验证页面，请改用扫码登录');
+      }
+      var msg = asText(json && (json.error || json.msg || (typeof json.data === 'string' ? json.data : '')));
+      throw new Error(msg || ('验证码发送失败（' + (errorCode || '未知错误') + '），号码或频率可能被限制'));
     }
     return true;
   }
@@ -401,8 +444,11 @@ module.exports.activate = function (host) {
       realKey,
       { iv: realKey.substring(realKey.length - 16), output: 'hex' }
     );
-    var masked = phone.length >= 11 ? phone.substring(0, 2) + '*****' + phone.substring(10, 11) : phone;
+    var masked = maskMobile(phone);
     var dev = await loadDevice();
+    try {
+      dev = await ensureDeviceRegistered(null);
+    } catch (e) {}
     var pk = await host.crypto.rsa.encrypt(
       JSON.stringify({ clienttime_ms: dateTime, key: randomKey }),
       RSA_LITE_MODULUS,
@@ -1034,6 +1080,8 @@ module.exports.activate = function (host) {
   async function ensureDeviceRegistered(session) {
     var current = await loadDevice();
     if (current.registered) return current;
+    var authUid = session && session.userid ? asInt(session.userid) : 0;
+    var authToken = session && session.token ? asText(session.token) : '';
     var body = {
       availableRamSize: 4983533568, availableRomSize: 48114719, availableSDSize: 48114717,
       basebandVer: '', batteryLevel: 100, batteryStatus: 3, brand: 'Redmi',
@@ -1058,7 +1106,7 @@ module.exports.activate = function (host) {
     var cipherBytes = await host.codec.hex.decode(cipherHex);
     var payload = await host.codec.base64.encode(cipherBytes);
     var p = await host.crypto.rsa.encrypt(JSON.stringify({
-      aes: sessionKey, uid: asInt(session.userid), token: session.token
+      aes: sessionKey, uid: authUid, token: authToken
     }), RSA_LITE_MODULUS, { padding: 'pkcs1', output: 'hex' });
     p = String(p || '').toUpperCase();
     var query = {
@@ -1066,13 +1114,14 @@ module.exports.activate = function (host) {
       clientver: CLIENT_VER, clienttime: unixNow(), part: 1, platid: 1, p: p
     };
     query.signature = await md5Hex(ANDROID_SALT + sortedParams(query) + payload + ANDROID_SALT);
+    var regHeaders = {
+      'User-Agent': UA_ANDROID,
+      'Content-Type': 'application/octet-stream'
+    };
+    if (authToken) regHeaders.Cookie = 'token=' + authToken + '; userid=' + authUid;
     var res = await host.net.fetch(REGISTER_DEV, {
       method: 'POST', query: query, body: payload,
-      headers: {
-        'User-Agent': UA_ANDROID,
-        'Content-Type': 'application/octet-stream',
-        'Cookie': 'token=' + session.token + '; userid=' + session.userid
-      },
+      headers: regHeaders,
       timeout: 12000
     });
     if (!res.ok) throw new Error('设备注册失败 HTTP ' + res.status);
