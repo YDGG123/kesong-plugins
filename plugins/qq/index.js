@@ -805,6 +805,7 @@ module.exports.activate = function (host) {
     return [
       { id: 'wechat', label: '微信扫码', kind: 'qr' },
       { id: 'qq', label: '手机 QQ 扫码', kind: 'qr' },
+      { id: 'qqmusic', label: 'QQ 音乐 App 扫码', kind: 'qr' },
       { id: 'sms', label: '手机号验证码', kind: 'sms' }
     ];
   }
@@ -991,18 +992,654 @@ module.exports.activate = function (host) {
     };
   }
 
+  // ---------- QQ 音乐 App 扫码登录（CreateQRCode + MQTT 5 over WSS） ----------
+
+  // 协议参考 L-1124/QQMusicApi（GPL-3.0）的 login.py / mqtt.py：
+  // 先用 music.login.LoginServer/CreateQRCode 取得二维码，再连接 mu.y.qq.com 的
+  // MQTT 5 over WebSocket 长连接并订阅 management.qrcode_login/{qrcodeID}，
+  // 收到 cookies 推送后调用 music.login.LoginServer/Login（tmeLoginType=6）换取凭证。
+  var MQTT_WS_BASE = 'wss://mu.y.qq.com:443';
+  var MQTT_WS_PATH = '/ws/handshake';
+  var MQTT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36';
+  var MQTT_HEADERS = {
+    'Origin': 'https://y.qq.com',
+    'Referer': 'https://y.qq.com/',
+    'User-Agent': MQTT_UA
+  };
+  var appQrMap = {};
+  var mqttEncoder = new TextEncoder();
+  var mqttDecoder = new TextDecoder('utf-8');
+
+  function mqttVarInt(value) {
+    var out = [];
+    var n = value;
+    do {
+      var b = n % 128;
+      n = Math.floor(n / 128);
+      if (n > 0) b = b | 0x80;
+      out.push(b);
+    } while (n > 0);
+    return out;
+  }
+
+  function mqttU16(value) {
+    return [(value >> 8) & 0xff, value & 0xff];
+  }
+
+  function mqttUtf8Bytes(text) {
+    var bytes = mqttEncoder.encode(String(text));
+    var out = mqttU16(bytes.length);
+    for (var i = 0; i < bytes.length; i++) out.push(bytes[i]);
+    return out;
+  }
+
+  function mqttUserProp(key, value) {
+    return [0x26].concat(mqttUtf8Bytes(key), mqttUtf8Bytes(value));
+  }
+
+  function mqttPacket(first, body) {
+    var bytes = new Uint8Array(1 + mqttVarInt(body.length).length + body.length);
+    var pos = 0;
+    bytes[pos++] = first;
+    var lenBytes = mqttVarInt(body.length);
+    for (var i = 0; i < lenBytes.length; i++) bytes[pos++] = lenBytes[i];
+    for (var j = 0; j < body.length; j++) bytes[pos++] = body[j];
+    return bytes;
+  }
+
+  function mqttConcat(a, b) {
+    if (!a || a.length === 0) return b;
+    if (!b || b.length === 0) return a;
+    var out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  }
+
+  function mqttHeaderInfo(bytes) {
+    if (!bytes || bytes.length < 2) return null;
+    var first = bytes[0];
+    var len = 0;
+    var mult = 1;
+    var i = 1;
+    while (true) {
+      if (i >= bytes.length) return { incomplete: true };
+      var b = bytes[i++];
+      len += (b & 0x7f) * mult;
+      if ((b & 0x80) === 0) break;
+      mult *= 128;
+      if (i > 5) throw new Error('QQ 音乐登录消息格式异常');
+    }
+    if (len > 256 * 1024) throw new Error('QQ 音乐登录消息过大');
+    return {
+      first: first,
+      type: first >> 4,
+      flags: first & 0x0f,
+      bodyStart: i,
+      total: i + len
+    };
+  }
+
+  function mqttDrain(state) {
+    while (state.packets.length < 32) {
+      var info = mqttHeaderInfo(state.buffer);
+      if (!info || info.incomplete) break;
+      if (state.buffer.length < info.total) break;
+      var copy = new Uint8Array(info.total);
+      copy.set(state.buffer.subarray(0, info.total), 0);
+      state.packets.push(copy);
+      state.buffer = state.buffer.subarray(info.total);
+    }
+  }
+
+  function mqttReader(bytes, start, end) {
+    return {
+      bytes: bytes,
+      pos: start,
+      end: end,
+      byte: function () {
+        if (this.pos >= this.end) throw new Error('QQ 音乐登录消息格式异常');
+        return this.bytes[this.pos++];
+      },
+      u16: function () {
+        var hi = this.byte();
+        var lo = this.byte();
+        return (hi << 8) | lo;
+      },
+      u32: function () {
+        var a = this.byte();
+        var b = this.byte();
+        var c = this.byte();
+        var d = this.byte();
+        return ((a * 16777216) + (b << 16) + (c << 8) + d);
+      },
+      varint: function () {
+        var value = 0;
+        var mult = 1;
+        for (var i = 0; i < 4; i++) {
+          var b = this.byte();
+          value += (b & 0x7f) * mult;
+          if ((b & 0x80) === 0) return value;
+          mult *= 128;
+        }
+        throw new Error('QQ 音乐登录消息格式异常');
+      },
+      raw: function (len) {
+        if (len < 0 || this.pos + len > this.end) throw new Error('QQ 音乐登录消息格式异常');
+        var out = this.bytes.subarray(this.pos, this.pos + len);
+        this.pos += len;
+        return out;
+      },
+      utf8: function () {
+        var len = this.u16();
+        return mqttDecoder.decode(this.raw(len));
+      },
+      rest: function () {
+        return this.raw(this.end - this.pos);
+      }
+    };
+  }
+
+  function mqttReadProperties(reader) {
+    var result = {
+      userProps: {},
+      authMethod: '',
+      serverReference: '',
+      serverKeepAlive: 0,
+      reasonString: ''
+    };
+    if (reader.pos >= reader.end) return result;
+    var propsLen = reader.varint();
+    var propsEnd = reader.pos + propsLen;
+    if (propsEnd > reader.end) throw new Error('QQ 音乐登录消息格式异常');
+    var limitReader = mqttReader(reader.bytes, reader.pos, propsEnd);
+    while (limitReader.pos < limitReader.end) {
+      var id = limitReader.byte();
+      if (id === 0x26) {
+        var key = limitReader.utf8();
+        result.userProps[key] = limitReader.utf8();
+      } else if (id === 0x15) {
+        result.authMethod = limitReader.utf8();
+      } else if (id === 0x1c) {
+        result.serverReference = limitReader.utf8();
+      } else if (id === 0x1f) {
+        result.reasonString = limitReader.utf8();
+      } else if (id === 0x13) {
+        result.serverKeepAlive = limitReader.u16();
+      } else if (id === 0x21 || id === 0x22 || id === 0x23) {
+        limitReader.u16();
+      } else if (id === 0x02 || id === 0x11 || id === 0x18 || id === 0x27) {
+        limitReader.u32();
+      } else if (id === 0x01 || id === 0x17 || id === 0x19 || id === 0x24 ||
+                 id === 0x25 || id === 0x28 || id === 0x29 || id === 0x2a) {
+        limitReader.byte();
+      } else if (id === 0x0b) {
+        limitReader.varint();
+      } else if (id === 0x03 || id === 0x08 || id === 0x12 || id === 0x1a) {
+        limitReader.utf8();
+      } else if (id === 0x09 || id === 0x16) {
+        var n = limitReader.u16();
+        limitReader.raw(n);
+      } else {
+        throw new Error('QQ 音乐登录消息包含不支持的属性');
+      }
+    }
+    reader.pos = propsEnd;
+    return result;
+  }
+
+  function mqttBuildConnect(qrcodeId) {
+    var clientId = String(Date.now()) + String(1000 + Math.floor(Math.random() * 9000));
+    var props = []
+      .concat([0x15], mqttUtf8Bytes('pass'))
+      .concat(mqttUserProp('tmeAppID', 'qqmusic'))
+      .concat(mqttUserProp('business', 'management'))
+      .concat(mqttUserProp('hashTag', qrcodeId))
+      .concat(mqttUserProp('clientTag', 'management.user'))
+      .concat(mqttUserProp('userID', qrcodeId));
+    var body = []
+      .concat(mqttU16(4), [0x4d, 0x51, 0x54, 0x54]) // "MQTT"
+      .concat([5, 0x02], mqttU16(45))
+      .concat(mqttVarInt(props.length), props)
+      .concat(mqttUtf8Bytes(clientId));
+    return mqttPacket(0x10, body);
+  }
+
+  function mqttBuildSubscribe(topic) {
+    var props = []
+      .concat(mqttUserProp('authorization', 'tmelogin'))
+      .concat(mqttUserProp('pubsub', 'unicast'));
+    var body = []
+      .concat(mqttU16(1))
+      .concat(mqttVarInt(props.length), props)
+      .concat(mqttUtf8Bytes(topic), [0]);
+    return mqttPacket(0x82, body);
+  }
+
+  function mqttRedirectPath(path, serverReference) {
+    var ref = asText(serverReference);
+    if (!ref || !/^[A-Za-z0-9_.:\-]+$/.test(ref)) throw new Error('QQ 音乐登录重定向地址异常');
+    var trimmed = String(path || MQTT_WS_PATH).replace(/\/+$/, '');
+    var parts = trimmed.split('/');
+    if (parts.length && parts[parts.length - 1].indexOf(':') >= 0) {
+      parts[parts.length - 1] = ref;
+      var replaced = parts.join('/');
+      return replaced.charAt(0) === '/' ? replaced : '/' + replaced;
+    }
+    return trimmed + '/' + ref;
+  }
+
+  function mqttParseConnack(packet) {
+    var info = mqttHeaderInfo(packet);
+    if (!info || info.type !== 2) throw new Error('QQ 音乐登录握手响应异常');
+    var reader = mqttReader(packet, info.bodyStart, info.total);
+    reader.byte(); // acknowledge flags
+    var reasonCode = reader.byte();
+    var props = mqttReadProperties(reader);
+    return {
+      reasonCode: reasonCode,
+      serverReference: props.serverReference,
+      serverKeepAlive: props.serverKeepAlive,
+      reasonString: props.reasonString
+    };
+  }
+
+  function mqttParseSuback(packet) {
+    var info = mqttHeaderInfo(packet);
+    if (!info || info.type !== 9) throw new Error('QQ 音乐登录订阅响应异常');
+    var reader = mqttReader(packet, info.bodyStart, info.total);
+    reader.u16(); // packet identifier
+    mqttReadProperties(reader);
+    if (reader.pos >= reader.end) throw new Error('QQ 音乐登录订阅响应异常');
+    while (reader.pos < reader.end) {
+      var code = reader.byte();
+      if (code >= 0x80) throw new Error('QQ 音乐登录订阅被拒绝');
+    }
+  }
+
+  function mqttParsePublish(packet) {
+    var info = mqttHeaderInfo(packet);
+    if (!info || info.type !== 3) return null;
+    var qos = (info.flags >> 1) & 0x03;
+    var reader = mqttReader(packet, info.bodyStart, info.total);
+    var topic = reader.utf8();
+    if (qos > 0) reader.u16();
+    var props = mqttReadProperties(reader);
+    var payloadBytes = reader.rest();
+    var payload = null;
+    var text = mqttDecoder.decode(payloadBytes);
+    if (text) {
+      try { payload = JSON.parse(text); } catch (e) { payload = null; }
+    }
+    return {
+      topic: topic,
+      userProps: props.userProps,
+      payload: payload,
+      text: text
+    };
+  }
+
+  function mqttAppQrState(qrId) {
+    return appQrMap[asText(qrId)] || null;
+  }
+
+  async function mqttCloseState(state) {
+    if (!state) return;
+    var wsId = state.wsId;
+    state.wsId = '';
+    state.connected = false;
+    state.buffer = new Uint8Array(0);
+    state.packets = [];
+    state.path = MQTT_WS_PATH;
+    if (wsId) {
+      try { await host.net.websocket.close(wsId); } catch (e) {}
+    }
+  }
+
+  async function mqttSend(state, bytes) {
+    if (!state.wsId) throw new Error('QQ 音乐登录连接未建立');
+    await host.net.websocket.send(state.wsId, bytes);
+    state.lastSendAt = Date.now();
+  }
+
+  async function mqttNextPacket(state, waitMs) {
+    var deadline = Date.now() + Math.max(0, waitMs);
+    while (true) {
+      mqttDrain(state);
+      if (state.packets.length > 0) return state.packets.shift();
+      var remain = deadline - Date.now();
+      if (remain <= 0) return null;
+      if (!state.wsId) throw new Error('QQ 音乐登录连接未建立');
+      var ev = await host.net.websocket.receive(state.wsId, Math.min(remain, 3000));
+      if (!ev || typeof ev !== 'object') continue;
+      if (ev.type === 'timeout') return null;
+      if (ev.type === 'closed' || ev.type === 'error') {
+        throw new Error('QQ 音乐登录连接已断开');
+      }
+      if (ev.type !== 'message') continue;
+      var chunk = ev.binary ? ev.data : mqttEncoder.encode(asText(ev.data));
+      if (!chunk || typeof chunk.length !== 'number') continue;
+      if (state.buffer.length + chunk.length > 256 * 1024) {
+        throw new Error('QQ 音乐登录消息过大');
+      }
+      state.buffer = mqttConcat(state.buffer, chunk);
+    }
+  }
+
+  function mqttAwaitHost(promise, ms, onLateResolve) {
+    return new Promise(function (resolve, reject) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) return;
+        settled = true;
+        if (onLateResolve) {
+          promise.then(function (value) {
+            try { onLateResolve(value); } catch (e) {}
+          }, function () {});
+        }
+        reject(new Error('QQ 音乐登录连接超时'));
+      }, Math.max(1, ms));
+      promise.then(function (value) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      }, function (err) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+  }
+
+  async function mqttSubscribe(state, deadline) {
+    await mqttSend(state, mqttBuildSubscribe('management.qrcode_login/' + state.qrId));
+    deadline = Math.min(deadline || Date.now() + 6000, Date.now() + 6000);
+    while (Date.now() < deadline) {
+      var pkt = await mqttNextPacket(state, Math.max(1, deadline - Date.now()));
+      if (!pkt) throw new Error('QQ 音乐登录订阅超时');
+      var type = pkt[0] >> 4;
+      if (type === 9) {
+        mqttParseSuback(pkt);
+        return;
+      }
+      if (type === 14) throw new Error('QQ 音乐登录连接被断开');
+      if (type === 3) state.packets.push(pkt);
+    }
+    throw new Error('QQ 音乐登录订阅超时');
+  }
+
+  async function mqttConnectState(state, deadline) {
+    // 整个握手（含重定向、CONNECT/CONNACK 与 SUBACK）限制在 12 秒内，避免超过宿主 20 秒的 invoke 超时。
+    deadline = deadline || Date.now() + 12000;
+    var redirects = 0;
+    while (true) {
+      if (Date.now() >= deadline) throw new Error('QQ 音乐登录连接超时');
+      var wsId = '';
+      var opening;
+      try {
+        opening = host.net.websocket.open(MQTT_WS_BASE + state.path, {
+          headers: MQTT_HEADERS,
+          protocols: ['mqtt']
+        });
+      } catch (e) {
+        throw new Error('QQ 音乐登录连接失败：' + (e && e.message ? e.message : String(e)));
+      }
+      try {
+        wsId = await mqttAwaitHost(opening, Math.min(6000, deadline - Date.now()), function (lateId) {
+          if (!lateId) return;
+          try {
+            var closing = host.net.websocket.close(lateId);
+            if (closing && typeof closing.catch === 'function') closing.catch(function () {});
+          } catch (e) {}
+        });
+      } catch (e) {
+        if (e && e.message === 'QQ 音乐登录连接超时') throw e;
+        throw new Error('QQ 音乐登录连接失败：' + (e && e.message ? e.message : String(e)));
+      }
+      if (!wsId) throw new Error('QQ 音乐登录连接失败');
+      state.wsId = wsId;
+      state.buffer = new Uint8Array(0);
+      state.packets = [];
+      state.connected = false;
+      try {
+        await mqttSend(state, mqttBuildConnect(state.qrId));
+        var connectDeadline = Math.min(deadline, Date.now() + 6000);
+        var ack = null;
+        while (Date.now() < connectDeadline) {
+          var pkt = await mqttNextPacket(state, Math.max(1, connectDeadline - Date.now()));
+          if (!pkt) break;
+          if ((pkt[0] >> 4) === 2) { ack = pkt; break; }
+        }
+        if (!ack) throw new Error('QQ 音乐登录连接超时');
+        var result = mqttParseConnack(ack);
+        if (result.reasonCode === 0) {
+          if (result.serverKeepAlive > 0) {
+            state.keepAliveMs = result.serverKeepAlive * 1000;
+          }
+          await mqttSubscribe(state, deadline);
+          state.connected = true;
+          state.lastSendAt = Date.now();
+          return;
+        }
+        if ((result.reasonCode === 0x9c || result.reasonCode === 0x9d) && result.serverReference) {
+          var nextPath = mqttRedirectPath(state.path, result.serverReference);
+          await mqttCloseState(state);
+          redirects++;
+          if (redirects > 3) throw new Error('QQ 音乐登录连接重定向次数过多');
+          state.path = nextPath;
+          continue;
+        }
+        throw new Error('QQ 音乐登录连接被拒绝（' + result.reasonCode + '）');
+      } catch (e) {
+        await mqttCloseState(state);
+        state.connected = false;
+        throw e;
+      }
+    }
+  }
+
+  async function closeAllAppQr() {
+    var ids = Object.keys(appQrMap);
+    var states = [];
+    for (var i = 0; i < ids.length; i++) states.push(appQrMap[ids[i]]);
+    appQrMap = {};
+    for (var j = 0; j < states.length; j++) {
+      await mqttCloseState(states[j]);
+    }
+  }
+
+  async function cleanupAppQr(qrId) {
+    var id = asText(qrId);
+    var state = appQrMap[id];
+    if (state) {
+      delete appQrMap[id];
+      await mqttCloseState(state);
+    }
+    delete qrMethodMap[id];
+  }
+
+  async function createAppQr() {
+    if (!host.net.websocket || typeof host.net.websocket.open !== 'function') {
+      throw new Error('当前可颂音乐版本不支持 QQ 音乐 App 扫码，请更新 App 后再试');
+    }
+    var raw = await callMusicuRaw(
+      'music.login.LoginServer',
+      'CreateQRCode',
+      { tmeAppID: 'qqmusic', ct: 11, cv: 20090008 },
+      null,
+      { ct: 23, cv: 0 },
+      15000
+    );
+    var data = raw.data && typeof raw.data === 'object' ? raw.data : {};
+    var qrcode = asText(data.qrcode);
+    var qrcodeId = asText(data.qrcodeID);
+    if (!qrcode || !qrcodeId) throw new Error('QQ 音乐 App 扫码二维码获取失败');
+    var b64 = qrcode.indexOf(',') >= 0 ? qrcode.slice(qrcode.lastIndexOf(',') + 1) : qrcode;
+    var bytes;
+    try {
+      bytes = await host.codec.base64.decode(b64);
+    } catch (e) {
+      throw new Error('QQ 音乐 App 扫码二维码解析失败');
+    }
+    var mime = imageMagic(bytes);
+    if (!mime) throw new Error('QQ 音乐 App 扫码二维码格式异常');
+    await closeAllAppQr();
+    appQrMap[qrcodeId] = {
+      qrId: qrcodeId,
+      wsId: '',
+      path: MQTT_WS_PATH,
+      buffer: new Uint8Array(0),
+      packets: [],
+      connected: false,
+      keepAliveMs: 45000,
+      lastSendAt: 0,
+      scanned: false
+    };
+    var expiresIn = intOrNull(data.expiresIn);
+    var expiresInMs = expiresIn && expiresIn > 0
+      ? Math.min(Math.max(expiresIn * 1000, 60000), 900000)
+      : 300000;
+    return {
+      qrId: qrcodeId,
+      imageDataUrl: 'data:' + mime + ';base64,' + await host.codec.base64.encode(bytes),
+      message: '请用 QQ 音乐 App 扫码登录',
+      expiresInMs: expiresInMs,
+      pollIntervalMs: 1500
+    };
+  }
+
+  async function mqttKeepAlive(state) {
+    var interval = Math.min(Math.max(Math.floor(state.keepAliveMs / 2), 5000), 20000);
+    if (Date.now() - state.lastSendAt >= interval) {
+      await mqttSend(state, new Uint8Array([0xc0, 0x00]));
+    }
+  }
+
+  async function pollAppQr(qrId) {
+    var id = asText(qrId);
+    var state = mqttAppQrState(id);
+    if (!state) return { status: 'cancelled', message: '二维码已失效，请重新获取' };
+    try {
+      if (!state.connected) {
+        await mqttConnectState(state, Date.now() + 12000);
+        return {
+          status: 'pending',
+          message: state.scanned ? '已扫码，请在 QQ 音乐 App 上确认登录' : '请用 QQ 音乐 App 扫码登录'
+        };
+      }
+      await mqttKeepAlive(state);
+      var deadline = Date.now() + 1200;
+      while (Date.now() < deadline) {
+        var pkt = await mqttNextPacket(state, Math.max(1, deadline - Date.now()));
+        if (!pkt) break;
+        var type = pkt[0] >> 4;
+        if (type === 12) continue; // PINGRESP
+        if (type === 14) {
+          await cleanupAppQr(id);
+          throw new Error('QQ 音乐登录连接被断开');
+        }
+        if (type !== 3) continue;
+        var message = mqttParsePublish(pkt);
+        if (!message) continue;
+        var eventType = asText(message.userProps.type);
+        if (eventType === 'scanned') {
+          state.scanned = true;
+          return { status: 'pending', message: '已扫码，请在 QQ 音乐 App 上确认登录' };
+        }
+        if (eventType === 'canceled') {
+          await cleanupAppQr(id);
+          return { status: 'cancelled', message: '已取消 QQ 音乐 App 扫码登录' };
+        }
+        if (eventType === 'timeout') {
+          await cleanupAppQr(id);
+          return { status: 'expired', message: '二维码已过期' };
+        }
+        if (eventType === 'loginFailed') {
+          await cleanupAppQr(id);
+          return { status: 'cancelled', message: 'QQ 音乐 App 登录失败，请重新扫码' };
+        }
+        if (eventType !== 'cookies') continue;
+        var payload = message.payload && typeof message.payload === 'object' ? message.payload : {};
+        var cookies = payload.cookies && typeof payload.cookies === 'object' ? payload.cookies : {};
+        var uinItem = cookies.qqmusic_uin && typeof cookies.qqmusic_uin === 'object' ? cookies.qqmusic_uin : null;
+        var keyItem = cookies.qqmusic_key && typeof cookies.qqmusic_key === 'object' ? cookies.qqmusic_key : null;
+        var uin = uinItem ? asText(uinItem.value) : '';
+        var key = keyItem ? asText(keyItem.value) : '';
+        if (!uin || !key) {
+          await cleanupAppQr(id);
+          return { status: 'cancelled', message: '获取登录凭据失败，请重新扫码' };
+        }
+        await cleanupAppQr(id);
+        var session;
+        try {
+          var musicid = Number(uin);
+          if (!/^\d{1,16}$/.test(uin) || !isFinite(musicid) || musicid <= 0) {
+            throw new Error('QQ 音乐登录账号异常');
+          }
+          var raw = await callMusicuRaw(
+            'music.login.LoginServer',
+            'Login',
+            { musicid: musicid, qrCodeID: id, token: key },
+            null,
+            { tmeLoginType: 6 },
+            18000
+          );
+          var data = raw.data && typeof raw.data === 'object' ? raw.data : {};
+          var musickey = asText(data.musickey);
+          var defaultType = musickey.indexOf('W_X') === 0 ? 1 : 2;
+          var credential = normalizeCredential(data, defaultType, raw.text);
+          if (credentialExpiryMs(credential, Date.now()) <= Date.now()) {
+            throw new Error('QQ 音乐登录凭证已过期，请重试');
+          }
+          session = await finalizeLogin(credential);
+        } catch (e) {
+          return {
+            status: 'cancelled',
+            message: 'QQ 音乐 App 登录失败：' + (e && e.message ? e.message : String(e))
+          };
+        }
+        return { status: 'confirmed', session: sessionOut(session) };
+      }
+      return {
+        status: 'pending',
+        message: state.scanned ? '已扫码，请在 QQ 音乐 App 上确认登录' : '等待扫码…'
+      };
+    } catch (e) {
+      await mqttCloseState(state);
+      state.connected = false;
+      throw e;
+    }
+  }
+
   async function createQrLogin(methodId) {
     var method = asText(methodId) || 'wechat';
-    var ticket = method === 'qq' ? await createQqQr() : await createWechatQr();
-    ticket.methodId = method === 'qq' ? 'qq' : 'wechat';
-    qrMethodMap[ticket.qrId] = ticket.methodId;
+    var ticket;
+    if (method === 'qq') ticket = await createQqQr();
+    else if (method === 'qqmusic') ticket = await createAppQr();
+    else {
+      method = 'wechat';
+      ticket = await createWechatQr();
+    }
+    ticket.methodId = method;
+    qrMethodMap[ticket.qrId] = method;
     return ticket;
   }
 
   async function cancelLogin(qrId) {
     var id = asText(qrId);
-    if (id) delete qrMethodMap[id];
-    else qrMethodMap = {};
+    if (id) {
+      delete qrMethodMap[id];
+      var state = appQrMap[id];
+      if (state) {
+        delete appQrMap[id];
+        await mqttCloseState(state);
+      }
+    } else {
+      qrMethodMap = {};
+      await closeAllAppQr();
+    }
   }
 
   async function pollWechatQr(qrId) {
@@ -1177,6 +1814,7 @@ module.exports.activate = function (host) {
     var id = asText(qrId);
     if (!id) throw new Error('二维码票据为空');
     var method = asText(methodId) || qrMethodMap[id] || 'wechat';
+    if (method === 'qqmusic') return await pollAppQr(id);
     delete qrMethodMap[id];
     if (method === 'qq') return await pollQqQr(id);
     return await pollWechatQr(id);

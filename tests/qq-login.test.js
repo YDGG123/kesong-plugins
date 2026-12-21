@@ -39,12 +39,94 @@ function response(status, payload) {
   };
 }
 
-function makeHarness() {
+
+function mqttVarInt(value) {
+  const out = [];
+  let n = value;
+  do {
+    let b = n % 128;
+    n = Math.floor(n / 128);
+    if (n > 0) b |= 0x80;
+    out.push(b);
+  } while (n > 0);
+  return Buffer.from(out);
+}
+
+function mqttUtf8(text) {
+  const body = Buffer.from(String(text), 'utf8');
+  const len = Buffer.alloc(2);
+  len.writeUInt16BE(body.length);
+  return Buffer.concat([len, body]);
+}
+
+function mqttPacket(first, body) {
+  return Buffer.concat([Buffer.from([first]), mqttVarInt(body.length), body]);
+}
+
+function mqttPropUser(key, value) {
+  return Buffer.concat([Buffer.from([0x26]), mqttUtf8(key), mqttUtf8(value)]);
+}
+
+function mqttPropUtf8(id, value) {
+  return Buffer.concat([Buffer.from([id]), mqttUtf8(value)]);
+}
+
+function mqttConnack(reason, props) {
+  const body = Buffer.concat([
+    Buffer.from([0x00, reason]),
+    mqttVarInt(props.length),
+    props,
+  ]);
+  return mqttPacket(0x20, body);
+}
+
+function mqttPublish(topic, userProps, payload) {
+  const propParts = [];
+  for (const [k, v] of Object.entries(userProps || {})) {
+    propParts.push(mqttPropUser(k, v));
+  }
+  const props = Buffer.concat(propParts);
+  const payloadBytes = Buffer.from(JSON.stringify(payload == null ? {} : payload), 'utf8');
+  return mqttPacket(
+    0x30,
+    Buffer.concat([mqttUtf8(topic), mqttVarInt(props.length), props, payloadBytes]),
+  );
+}
+
+function mqttPacketType(bytes) {
+  return bytes[0] >> 4;
+}
+
+function containsBytes(haystack, needle) {
+  return Buffer.from(haystack).includes(Buffer.from(needle));
+}
+
+function makeHarness(options = {}) {
   const now = Date.now();
+  const wsConfig = Object.assign({
+    redirect: true,
+    serverReference: '11.168.20.221:29001',
+    redirectForever: false,
+    subackCode: 0,
+    failOpenCount: 0,
+    hangOpen: false,
+  }, options.ws || {});
   const storage = new Map([['device.v1', baseDevice(now)]]);
   const secrets = new Map();
   const requests = [];
+  const wsEvents = { opened: [], sent: [], closed: [], closeCalls: [], connections: new Map(), hangResolvers: [] };
+  let wsSeq = 0;
   const replies = {
+    createQr: {
+      item: {
+        code: 0,
+        data: {
+          qrcode: 'data:image/png;base64,' + Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]).toString('base64'),
+          qrcodeID: 'qr-app-1',
+          expiresIn: 900,
+        },
+      },
+    },
     sendSms: { item: { code: 0 } },
     login: {
       item: {
@@ -81,6 +163,9 @@ function makeHarness() {
           throw new Error('unexpected network request: ' + url);
         }
         const req = body && body.req_0 ? body.req_0 : {};
+        if (req.module === 'music.login.LoginServer' && req.method === 'CreateQRCode') {
+          return response(200, { code: 0, req_0: replies.createQr.item });
+        }
         if (req.module === 'music.login.LoginServer' && req.method === 'SendPhoneAuthCode') {
           return response(200, { code: 0, req_0: replies.sendSms.item });
         }
@@ -95,7 +180,76 @@ function makeHarness() {
         }
         throw new Error('unexpected module: ' + req.module + '/' + req.method);
       },
-      cookies: { clear: async () => {} }
+      cookies: { clear: async () => {} },
+      websocket: {
+        async open(url, opts) {
+          wsEvents.opened.push({ url, opts });
+          if (wsConfig.failOpenCount > 0) {
+            wsConfig.failOpenCount--;
+            throw new Error('网络连接失败');
+          }
+          if (wsConfig.hangOpen) {
+            return await new Promise((resolve) => {
+              wsEvents.hangResolvers.push(resolve);
+            });
+          }
+          const id = 'ws-' + (++wsSeq);
+          wsEvents.connections.set(id, {
+            id, url, opts, inbox: [], closed: false,
+          });
+          return id;
+        },
+        async send(id, data) {
+          const entry = wsEvents.connections.get(id);
+          assert.ok(entry, 'WebSocket 连接应存在：' + id);
+          assert.equal(entry.closed, false, 'WebSocket 连接不应已关闭');
+          const bytes = new Uint8Array(data);
+          wsEvents.sent.push({ id, url: entry.url, bytes });
+          const type = bytes[0] >> 4;
+          if (type === 1) {
+            const path = new URL(entry.url).pathname;
+            const shouldRedirect = wsConfig.redirect && (wsConfig.redirectForever || path === '/ws/handshake');
+            if (shouldRedirect) {
+              const props = Buffer.concat([
+                mqttPropUtf8(0x1c, wsConfig.serverReference),
+                mqttPropUser('server', 'mqtt-node'),
+                Buffer.from([0x13, 0x00, 0x2d]),
+              ]);
+              entry.inbox.push(mqttConnack(0x9d, props));
+            } else {
+              entry.inbox.push(mqttConnack(0x00, Buffer.alloc(0)));
+            }
+          } else if (type === 8) {
+            entry.inbox.push(mqttPacket(0x90, Buffer.from([0x00, 0x01, 0x00, wsConfig.subackCode])));
+          } else if (type === 12) {
+            entry.inbox.push(Buffer.from([0xd0, 0x00]));
+          }
+        },
+        async receive(id, timeoutMs) {
+          const entry = wsEvents.connections.get(id);
+          if (!entry || entry.closed) return { type: 'closed', code: 1000, reason: '' };
+          if (entry.inbox.length > 0) {
+            return { type: 'message', binary: true, data: new Uint8Array(entry.inbox.shift()) };
+          }
+          return { type: 'timeout' };
+        },
+        async close(id) {
+          wsEvents.closeCalls.push(id);
+          const entry = wsEvents.connections.get(id);
+          if (!entry) return false;
+          if (!entry.closed) {
+            entry.closed = true;
+            wsEvents.closed.push(id);
+          }
+          return true;
+        },
+      },
+    },
+    codec: {
+      base64: {
+        encode: async (bytes) => Buffer.from(bytes).toString('base64'),
+        decode: async (text) => new Uint8Array(Buffer.from(String(text), 'base64')),
+      },
     },
     storage: {
       get: (key) => storage.get(key),
@@ -120,16 +274,37 @@ function makeHarness() {
   new Function('module', 'exports', 'host', pluginCode)(moduleObj, moduleObj.exports, host);
   moduleObj.exports.activate(host);
   const auth = host.sources.registered.capabilities['auth@1'];
-  return { host, storage, secrets, requests, replies, auth };
+  function pushWsMessage(bytes, opts = {}) {
+    const ids = Array.from(wsEvents.connections.keys()).filter((id) => !wsEvents.connections.get(id).closed);
+    assert.ok(ids.length > 0, '应有活动的 WebSocket 连接');
+    const entry = wsEvents.connections.get(ids[ids.length - 1]);
+    const buf = Buffer.from(bytes);
+    if (opts.split) {
+      const mid = Math.max(1, Math.floor(buf.length / 2));
+      entry.inbox.push(buf.subarray(0, mid), buf.subarray(mid));
+    } else {
+      entry.inbox.push(buf);
+    }
+    return entry;
+  }
+  function activeWsEntry() {
+    const ids = Array.from(wsEvents.connections.keys()).filter((id) => !wsEvents.connections.get(id).closed);
+    return ids.length ? wsEvents.connections.get(ids[ids.length - 1]) : null;
+  }
+  return {
+    host, storage, secrets, requests, replies, auth,
+    wsEvents, wsConfig, pushWsMessage, activeWsEntry,
+  };
 }
 
-test('登录方式包含微信扫码、手机 QQ 扫码与手机号验证码', () => {
+test('登录方式包含微信扫码、手机 QQ 扫码、QQ 音乐 App 扫码与手机号验证码', () => {
   const h = makeHarness();
   assert.deepEqual(
     h.auth.getLoginMethods().map((m) => [m.id, m.kind, m.label]),
     [
       ['wechat', 'qr', '微信扫码'],
       ['qq', 'qr', '手机 QQ 扫码'],
+      ['qqmusic', 'qr', 'QQ 音乐 App 扫码'],
       ['sms', 'sms', '手机号验证码'],
     ],
   );
@@ -267,4 +442,258 @@ test('手机号登录：验证码错误、未绑定、设备上限、风控与�
   await assert.rejects(h.auth.smsLogin('13800138000', '123'), /短信中的验证码/);
   await assert.rejects(h.auth.smsLogin('13800138000', '123456789'), /短信中的验证码/);
   await assert.rejects(h.auth.smsLogin('123', '123456'), /11 位手机号/);
+});
+
+test('QQ 音乐 App 扫码：创建二维码并走 MQTT 重定向与订阅（带属性解析）', async () => {
+  const h = makeHarness();
+  const ticket = await h.auth.createQrLogin('qqmusic');
+  assert.equal(ticket.qrId, 'qr-app-1');
+  assert.equal(ticket.methodId, 'qqmusic');
+  assert.equal(ticket.message, '请用 QQ 音乐 App 扫码登录');
+  assert.equal(ticket.pollIntervalMs, 1500);
+  assert.equal(ticket.expiresInMs, 900000);
+  assert.ok(ticket.imageDataUrl.startsWith('data:image/png;base64,'));
+
+  const createCall = h.requests.at(-1);
+  assert.equal(createCall.body.req_0.module, 'music.login.LoginServer');
+  assert.equal(createCall.body.req_0.method, 'CreateQRCode');
+  assert.deepEqual(createCall.body.req_0.param, {
+    tmeAppID: 'qqmusic',
+    ct: 11,
+    cv: 20090008,
+  });
+  assert.equal(createCall.body.comm.ct, 23);
+  assert.equal(createCall.body.comm.cv, 0);
+
+  const first = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+  assert.deepEqual(first, { status: 'pending', message: '请用 QQ 音乐 App 扫码登录' });
+
+  assert.equal(h.wsEvents.opened.length, 2);
+  assert.equal(h.wsEvents.opened[0].url, 'wss://mu.y.qq.com:443/ws/handshake');
+  assert.equal(h.wsEvents.opened[1].url, 'wss://mu.y.qq.com:443/ws/handshake/11.168.20.221:29001');
+  for (const open of h.wsEvents.opened) {
+    assert.deepEqual(open.opts.protocols, ['mqtt']);
+    assert.equal(open.opts.headers.Origin, 'https://y.qq.com');
+    assert.equal(open.opts.headers.Referer, 'https://y.qq.com/');
+    assert.ok(open.opts.headers['User-Agent'].includes('Chrome/'));
+  }
+
+  const firstWsId = h.wsEvents.opened.length >= 1 ? 'ws-1' : '';
+  assert.deepEqual(h.wsEvents.closed, [firstWsId]);
+  const sentByFirst = h.wsEvents.sent.filter((s) => s.id === firstWsId);
+  assert.equal(sentByFirst.length, 1);
+  assert.equal(mqttPacketType(sentByFirst[0].bytes), 1);
+  const connectBytes = Buffer.from(sentByFirst[0].bytes);
+  for (const expected of ['MQTT', 'pass', 'tmeAppID', 'qqmusic', 'business', 'management',
+    'hashTag', 'qr-app-1', 'clientTag', 'management.user', 'userID']) {
+    assert.ok(containsBytes(connectBytes, expected), 'CONNECT 应包含 ' + expected);
+  }
+
+  const secondWsId = 'ws-2';
+  const sentBySecond = h.wsEvents.sent.filter((s) => s.id === secondWsId);
+  assert.equal(sentBySecond.length, 2);
+  assert.equal(mqttPacketType(sentBySecond[0].bytes), 1);
+  assert.equal(mqttPacketType(sentBySecond[1].bytes), 8);
+  const subscribeBytes = Buffer.from(sentBySecond[1].bytes);
+  assert.ok(containsBytes(subscribeBytes, 'management.qrcode_login/qr-app-1'));
+  assert.ok(containsBytes(subscribeBytes, 'authorization'));
+  assert.ok(containsBytes(subscribeBytes, 'tmelogin'));
+  assert.ok(containsBytes(subscribeBytes, 'pubsub'));
+  assert.ok(containsBytes(subscribeBytes, 'unicast'));
+  assert.equal(h.activeWsEntry().id, secondWsId);
+});
+
+test('QQ 音乐 App 扫码：扫码提醒、成功换取凭证并保存会话', async () => {
+  const h = makeHarness();
+  const ticket = await h.auth.createQrLogin('qqmusic');
+  await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+
+  const topic = 'management.qrcode_login/qr-app-1';
+  h.pushWsMessage(mqttPublish(topic, { type: 'scanned' }, {}), { split: true });
+  const scanned = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+  assert.deepEqual(scanned, { status: 'pending', message: '已扫码，请在 QQ 音乐 App 上确认登录' });
+
+  // 后续轮询仍保持“已扫码待确认”，不能退回“等待扫码”。
+  const stillPending = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+  assert.equal(stillPending.message, '已扫码，请在 QQ 音乐 App 上确认登录');
+
+  h.pushWsMessage(mqttPublish(topic, { type: 'cookies' }, {
+    cookies: {
+      qqmusic_uin: { value: '10001' },
+      qqmusic_key: { value: 'W_X_APP_KEY' },
+    },
+  }));
+  const confirmed = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+  assert.equal(confirmed.status, 'confirmed');
+  assert.equal(confirmed.session.userId, '10001');
+  assert.equal(confirmed.session.nickname, '短信用户');
+  assert.equal(confirmed.session.membershipLabel, '绿钻会员');
+  assert.equal(confirmed.session.credentials.credential.musickey, 'W_X_TEST_KEY');
+  assert.equal(confirmed.session.credentials.credential.loginType, 2);
+
+  const loginCall = h.requests.find((r) => r.body && r.body.req_0 && r.body.req_0.method === 'Login');
+  assert.deepEqual(loginCall.body.req_0.param, {
+    musicid: 10001,
+    qrCodeID: 'qr-app-1',
+    token: 'W_X_APP_KEY',
+  });
+  assert.equal(loginCall.body.comm.tmeLoginType, 6);
+  assert.equal(loginCall.body.req_0.param.qrCodeID, 'qr-app-1');
+  assert.equal(h.wsEvents.closed.length, 2);
+
+  const after = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+  assert.deepEqual(after, { status: 'cancelled', message: '二维码已失效，请重新获取' });
+});
+
+test('QQ 音乐 App 扫码：取消、过期、失败与凭据缺失事件都会收尾并关闭连接', async () => {
+  const cases = [
+    ['canceled', { status: 'cancelled', message: '已取消 QQ 音乐 App 扫码登录' }],
+    ['timeout', { status: 'expired', message: '二维码已过期' }],
+    ['loginFailed', { status: 'cancelled', message: 'QQ 音乐 App 登录失败，请重新扫码' }],
+    ['cookies', { status: 'cancelled', message: '获取登录凭据失败，请重新扫码' }],
+  ];
+  for (const [eventType, expected] of cases) {
+    const h = makeHarness();
+    const ticket = await h.auth.createQrLogin('qqmusic');
+    await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+    const payload = eventType === 'cookies'
+      ? { cookies: { qqmusic_uin: { value: '10001' } } }
+      : { reason: 'test' };
+    h.pushWsMessage(mqttPublish('management.qrcode_login/qr-app-1', { type: eventType }, payload));
+    const result = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+    assert.deepEqual(result, expected, '事件 ' + eventType);
+    assert.equal(h.activeWsEntry(), null, '事件 ' + eventType + ' 后连接应关闭');
+    const after = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+    assert.equal(after.status, 'cancelled');
+  }
+});
+
+test('QQ 音乐 App 扫码：cancelLogin 不传票据时关闭全部连接；按票据取消只清对应票据', async () => {
+  const h = makeHarness();
+  const ticket = await h.auth.createQrLogin('qqmusic');
+  await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+  assert.ok(h.activeWsEntry());
+
+  await h.auth.cancelLogin();
+  assert.equal(h.activeWsEntry(), null);
+  const afterCancel = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+  assert.deepEqual(afterCancel, { status: 'cancelled', message: '二维码已失效，请重新获取' });
+
+  await h.auth.cancelLogin('not-exist');
+  await h.auth.cancelLogin(ticket.qrId);
+});
+
+test('QQ 音乐 App 扫码：连接失败后下次轮询会重连', async () => {
+  const h = makeHarness({ ws: { failOpenCount: 1 } });
+  const ticket = await h.auth.createQrLogin('qqmusic');
+  await assert.rejects(
+    h.auth.pollQrLogin(ticket.qrId, ticket.methodId),
+    /QQ 音乐登录连接失败：网络连接失败/,
+  );
+  const retried = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+  assert.deepEqual(retried, { status: 'pending', message: '请用 QQ 音乐 App 扫码登录' });
+  assert.equal(h.wsEvents.opened.length, 3);
+  assert.equal(h.wsEvents.opened[2].url, 'wss://mu.y.qq.com:443/ws/handshake/11.168.20.221:29001');
+});
+
+test('QQ 音乐 App 扫码：重定向上限、非法重定向地址与订阅拒绝都会报错并关闭连接', async () => {
+  {
+    const h = makeHarness({ ws: { redirectForever: true } });
+    const ticket = await h.auth.createQrLogin('qqmusic');
+    await assert.rejects(
+      h.auth.pollQrLogin(ticket.qrId, ticket.methodId),
+      /重定向次数过多/,
+    );
+    assert.equal(h.wsEvents.opened.length, 4);
+    assert.equal(h.wsEvents.closed.length, 4);
+    assert.equal(h.activeWsEntry(), null);
+  }
+  {
+    const h = makeHarness({ ws: { serverReference: 'evil.example.com/redirect' } });
+    const ticket = await h.auth.createQrLogin('qqmusic');
+    await assert.rejects(
+      h.auth.pollQrLogin(ticket.qrId, ticket.methodId),
+      /重定向地址异常/,
+    );
+    assert.equal(h.wsEvents.closed.length, 1);
+  }
+  {
+    const h = makeHarness({ ws: { subackCode: 0x80 } });
+    const ticket = await h.auth.createQrLogin('qqmusic');
+    await assert.rejects(
+      h.auth.pollQrLogin(ticket.qrId, ticket.methodId),
+      /订阅被拒绝/,
+    );
+    assert.equal(h.wsEvents.closed.length, 2);
+  }
+});
+
+test('QQ 音乐 App 扫码：旧宿主缺少 WebSocket 能力与二维码缺失时报可读错误', async () => {
+  const oldHost = makeHarness();
+  delete oldHost.host.net.websocket;
+  await assert.rejects(
+    oldHost.auth.createQrLogin('qqmusic'),
+    /当前可颂音乐版本不支持 QQ 音乐 App 扫码/,
+  );
+
+  const h = makeHarness();
+  h.replies.createQr.item.data.qrcode = '';
+  await assert.rejects(h.auth.createQrLogin('qqmusic'), /二维码获取失败/);
+  h.replies.createQr.item.data.qrcode = 'data:image/png;base64,' + Buffer.from('not-an-image').toString('base64');
+  await assert.rejects(h.auth.createQrLogin('qqmusic'), /二维码格式异常/);
+});
+
+test('QQ 音乐 App 扫码：长连接空闲时按服务端保活间隔发送 PINGREQ', async () => {
+  const h = makeHarness({ ws: { redirect: false } });
+  const ticket = await h.auth.createQrLogin('qqmusic');
+  const realNow = Date.now;
+  const base = realNow();
+  let offset = 0;
+  Date.now = () => base + offset;
+  try {
+    const first = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+    assert.equal(first.status, 'pending');
+    assert.equal(h.wsEvents.opened.length, 1);
+    assert.equal(h.wsEvents.closed.length, 0);
+
+    const before = h.wsEvents.sent.length;
+    offset = 30000;
+    const idle = await h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+    assert.equal(idle.status, 'pending');
+    const sentAfter = h.wsEvents.sent.slice(before);
+    assert.ok(sentAfter.some((item) => mqttPacketType(item.bytes) === 12),
+      '空闲超过保活间隔后应发送 PINGREQ');
+    assert.equal(h.activeWsEntry() !== null, true);
+
+    // PINGRESP 已被消费，不会误判为断开。
+    await h.auth.cancelLogin();
+    assert.equal(h.activeWsEntry(), null);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('QQ 音乐 App 扫码：WebSocket 握手挂起会超时报错，迟到连接会被关闭', async () => {
+  const h = makeHarness({ ws: { hangOpen: true } });
+  const ticket = await h.auth.createQrLogin('qqmusic');
+  const realSetTimeout = global.setTimeout;
+  let timerFn = null;
+  global.setTimeout = (fn, ms) => {
+    timerFn = fn;
+    return 123;
+  };
+  try {
+    const pending = h.auth.pollQrLogin(ticket.qrId, ticket.methodId);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(timerFn, '应注册连接超时计时器');
+    timerFn();
+    await assert.rejects(pending, /QQ 音乐登录连接超时/);
+  } finally {
+    global.setTimeout = realSetTimeout;
+  }
+  assert.equal(h.wsEvents.hangResolvers.length, 1);
+  h.wsEvents.hangResolvers[0]('ws-late');
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(h.wsEvents.closeCalls.includes('ws-late'), '迟到的 WebSocket 连接应被关闭');
 });
