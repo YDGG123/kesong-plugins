@@ -52,10 +52,10 @@ module.exports.activate = function (host) {
   var deviceCache = null;
   var playlistMap = null;
   var qrMethodMap = {};
-  var fmCursor = { uid: '', radarPage: 0, lastGuessAt: 0 };
+  var fmCursor = { uid: '', lastGuessAt: 0 };
 
   function resetFmCursor() {
-    fmCursor = { uid: '', radarPage: 0, lastGuessAt: 0 };
+    fmCursor = { uid: '', lastGuessAt: 0 };
   }
 
   function ensureFmCursor(session) {
@@ -2249,7 +2249,7 @@ module.exports.activate = function (host) {
     return pageOf(pageData.items, pageData.total, pageData.hasMore);
   }
 
-  // ---------- 每日推荐与私人电台（雷达刷歌 / 猜你喜欢） ----------
+  // ---------- 每日推荐与猜你喜欢 ----------
 
   function sleepMs(ms) {
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
@@ -2273,11 +2273,7 @@ module.exports.activate = function (host) {
   function fmEntries() {
     return [
       {
-        id: 'radar', name: '雷达刷歌', hint: '按最近的收藏和口味连续刷歌',
-        icon: 'radar', personal: true
-      },
-      {
-        id: 'guess', name: '猜你喜欢', hint: '个性化推荐电台，越听越懂你',
+        id: 'guess', name: '猜你喜欢', hint: '选听歌模式和音乐风格，越听越懂你',
         icon: 'heart', personal: true
       }
     ];
@@ -2285,9 +2281,76 @@ module.exports.activate = function (host) {
 
   function normalizeFmChannel(channelId) {
     var id = asText(channelId);
-    if (!id) return 'radar';
-    if (id === 'radar' || id === 'guess') return id;
+    if (!id || id === 'guess') return 'guess';
     throw host.sources.error('invalid', '不支持的 QQ 音乐 FM 频道：' + id);
+  }
+
+  function normalizeGuessOption(optionId) {
+    var poolId = asText(optionId);
+    if (!poolId) return '';
+    if (!/^\d{1,12}$/.test(poolId)) {
+      throw host.sources.error('invalid', '不支持的听歌模式或音乐风格：' + poolId);
+    }
+    return poolId;
+  }
+
+  function parseRadioOptions(rows, seen, configMap) {
+    var out = [];
+    if (!Array.isArray(rows)) return out;
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      if (!row || typeof row !== 'object') continue;
+      var ext = row.Ext && typeof row.Ext === 'object' ? row.Ext : {};
+      var poolId = asText(ext.pool_id);
+      if (!/^\d{1,12}$/.test(poolId) || seen[poolId]) continue;
+      var name = asText(row.Name);
+      if (!name) continue;
+      seen[poolId] = true;
+      var configId = asText(row.Id);
+      if (configMap && configId) configMap[configId] = poolId;
+      out.push({
+        id: poolId,
+        name: name,
+        hint: asText(ext.ShowName),
+        iconUrl: httpsImage(row.Pic) || httpsImage(ext.PicLight) || httpsImage(ext.PicDark) || ''
+      });
+    }
+    return out;
+  }
+
+  function findDefaultRadioOption(groups, selectedRows, configMap) {
+    var all = [];
+    for (var i = 0; i < groups.length; i++) {
+      var options = groups[i].options;
+      for (var j = 0; j < options.length; j++) all.push(options[j]);
+    }
+    if (Array.isArray(selectedRows)) {
+      for (var k = 0; k < selectedRows.length; k++) {
+        var row = selectedRows[k];
+        if (!row || typeof row !== 'object') continue;
+        var ext = row.Ext && typeof row.Ext === 'object' ? row.Ext : {};
+        var ids = [asText(ext.pool_id), asText(row.pool_id)];
+        for (var m = 0; m < ids.length; m++) {
+          if (!ids[m]) continue;
+          for (var n = 0; n < all.length; n++) {
+            if (all[n].id === ids[m]) return all[n].id;
+          }
+        }
+        var configId = asText(row.Id);
+        if (configId && configMap && configMap[configId]) {
+          for (var p = 0; p < all.length; p++) {
+            if (all[p].id === configMap[configId]) return all[p].id;
+          }
+        }
+      }
+    }
+    var modes = groups.length && groups[0].id === 'mode' ? groups[0].options : [];
+    for (var a = 0; a < modes.length; a++) {
+      if (modes[a].name.indexOf('默认') >= 0 || modes[a].id === '18' || modes[a].id === '1000') return modes[a].id;
+    }
+    if (modes.length) return modes[0].id;
+    if (all.length) return all[0].id;
+    return '';
   }
 
   async function getDailySongs() {
@@ -2318,35 +2381,53 @@ module.exports.activate = function (host) {
     return fmEntries();
   }
 
-  async function fetchRadarBatch(session, cursor) {
-    if (cursor.radarPage >= 100) return pageOf([], 0, false);
-    var page = cursor.radarPage + 1;
+  async function getFmOptions(channelId) {
+    var channel = normalizeFmChannel(channelId);
+    if (channel !== 'guess') return { groups: [], selectedId: '', subtitle: '' };
+    var session = await requireSession();
     var data;
     try {
-      data = await callMusicu('music.recommend.TrackRelationServer', 'GetRadarSong', {
-        Page: page, ReqType: 0, FavSongs: [], EntranceSongs: []
+      data = await callMusicu('music.startup.RadioConfig', 'GetRadioSceneConfigs', {
+        Ext: { client_time: String(Math.floor(Date.now() / 1000)) }
       }, session.credential);
     } catch (e) {
       if (isCredentialRejected(e)) throw authRequired(e.qqCode, e.qqGlobal);
       throw e;
     }
     if (!data || typeof data !== 'object') {
-      throw host.sources.error('parse', 'QQ 音乐雷达刷歌返回格式异常');
+      throw host.sources.error('parse', 'QQ 音乐猜你喜欢模式目录返回格式异常');
     }
-    cursor.radarPage = page;
-    var items = parseRecommendSongs(Array.isArray(data.VecSongs) ? data.VecSongs : []);
-    return pageOf(items, items.length, data.HasMore === true);
+    if (data.code !== undefined && asInt(data.code) !== 0) {
+      throw host.sources.error('recommendation', 'QQ 音乐猜你喜欢模式暂时拿不到，请稍后再试');
+    }
+    var seen = {};
+    var configMap = {};
+    var modes = parseRadioOptions(data.TopConfigList, seen, configMap);
+    var scenes = parseRadioOptions(data.ConfigList, seen, configMap);
+    var groups = [];
+    if (modes.length) groups.push({ id: 'mode', title: '听歌模式', layout: 'chips', options: modes });
+    if (scenes.length) groups.push({ id: 'scene', title: '音乐风格与场景', layout: 'grid', options: scenes });
+    if (!groups.length) {
+      throw host.sources.error('recommendation', 'QQ 音乐猜你喜欢暂时没有可选的听歌模式');
+    }
+    var ext = data.Ext && typeof data.Ext === 'object' ? data.Ext : {};
+    return {
+      groups: groups,
+      selectedId: findDefaultRadioOption(groups, data.SelectConfigList, configMap),
+      subtitle: firstText([ext.scene_sub_title, data.RecommendReason, ''])
+    };
   }
 
-  async function fetchGuessBatch(session, cursor) {
+  async function fetchGuessBatch(session, cursor, optionId) {
+    var poolId = normalizeGuessOption(optionId);
     var wait = 520 - (Date.now() - cursor.lastGuessAt);
     if (cursor.lastGuessAt > 0 && wait > 0) await sleepMs(wait);
     cursor.lastGuessAt = Date.now();
+    var param = { id: 99, firstplay: 1, num: 15 };
+    if (poolId) param.ext = { scene_id: poolId };
     var data;
     try {
-      data = await callMusicu('music.radioProxy.MbTrackRadioSvr', 'get_radio_track', {
-        id: 99, firstplay: 1, num: 15
-      }, session.credential);
+      data = await callMusicu('music.radioProxy.MbTrackRadioSvr', 'get_radio_track', param, session.credential);
     } catch (e) {
       if (isCredentialRejected(e)) throw authRequired(e.qqCode, e.qqGlobal);
       throw e;
@@ -2359,22 +2440,22 @@ module.exports.activate = function (host) {
     return pageOf(items, items.length, true);
   }
 
-  async function fetchFmBatch(channelId) {
+  async function fetchFmBatch(channelId, optionId) {
     var channel = normalizeFmChannel(channelId);
     var session = await requireSession();
     var cursor = ensureFmCursor(session);
-    if (channel === 'radar') return await fetchRadarBatch(session, cursor);
-    return await fetchGuessBatch(session, cursor);
+    if (channel === 'guess') return await fetchGuessBatch(session, cursor, optionId);
+    return pageOf([], 0, false);
   }
 
-  async function getFmTracks(channelId) {
-    return await fetchFmBatch(channelId);
+  async function getFmTracks(channelId, optionId) {
+    return await fetchFmBatch(channelId, optionId);
   }
 
   async function reportFmFeedback(song, feedback) {
     var mode = asText(feedback && feedback.mode);
-    if (mode !== 'radar' && mode !== 'guess') return [];
-    var page = await fetchFmBatch(mode);
+    if (mode !== 'guess') return [];
+    var page = await fetchFmBatch(mode, feedback && feedback.optionId);
     return page.items;
   }
 
@@ -2865,6 +2946,7 @@ module.exports.activate = function (host) {
         getDailySongs: getDailySongs,
         getFmChannels: getFmChannels,
         getRecommendationEntries: getRecommendationEntries,
+        getFmOptions: getFmOptions,
         getFmTracks: getFmTracks,
         reportFmFeedback: reportFmFeedback
       },

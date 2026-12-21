@@ -39,7 +39,7 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 
 ## 来源与许可
 
-QQ 音乐插件中四种登录方式与每日推荐 / 雷达刷歌 / 猜你喜欢推荐接口的参考来源、使用范围与许可证说明见 [docs/QQ_LOGIN_SOURCES.md](docs/QQ_LOGIN_SOURCES.md)。
+QQ 音乐插件中四种登录方式与每日推荐 / 猜你喜欢（听歌模式与音乐风格）推荐接口的参考来源、使用范围与许可证说明见 [docs/QQ_LOGIN_SOURCES.md](docs/QQ_LOGIN_SOURCES.md)。
 
 ## 签名
 

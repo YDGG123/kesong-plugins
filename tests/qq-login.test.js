@@ -153,8 +153,24 @@ function makeHarness(options = {}) {
       }
     },
     daily: { code: 0, songlist: [] },
-    radarPages: [],
     guessBatches: [],
+    radioConfig: {
+      code: 0,
+      TopConfigList: [
+        { Id: 17, Name: '探索模式', Pic: 'https://y.qq.com/explore.png', Ext: { pool_id: '1001', ShowName: '探索', PicLight: 'https://y.qq.com/explore-light.png' } },
+        { Id: 18, Name: '默认模式', Pic: 'https://y.qq.com/default.png', Ext: { pool_id: '1000', ShowName: '默认' } },
+        { Id: 19, Name: '熟悉模式', Ext: { pool_id: '1002', ShowName: '熟悉' } },
+      ],
+      ConfigList: [
+        { Id: 15, Name: '动感DJ', Pic: 'http://y.qq.com/dj.png', Ext: { pool_id: '4056', ShowName: '动感DJ' } },
+        { Id: 16, Name: '重复DJ', Ext: { pool_id: '4056' } },
+        { Id: 20, Name: '坏数据', Ext: { pool_id: 'abc' } },
+        { Id: 21, Name: '缺池子', Ext: {} },
+        { Id: 22, Name: '  ', Ext: { pool_id: '9999' } },
+      ],
+      SelectConfigList: [],
+      Ext: { scene_sub_title: '晚上好呀' },
+    },
     recommendErrorCode: null,
   };
 
@@ -188,11 +204,9 @@ function makeHarness(options = {}) {
         if (req.module === 'music.srfDissInfo.aiDissInfo' && req.method === 'uniform_get_Dissinfo') {
           return response(200, { code: 0, req_0: { code: 0, data: replies.daily } });
         }
-        if (req.module === 'music.recommend.TrackRelationServer' && req.method === 'GetRadarSong') {
-          const payload = replies.radarPages.length
-            ? replies.radarPages.shift()
-            : { VecSongs: [], HasMore: false };
-          return response(200, { code: 0, req_0: { code: 0, data: payload } });
+        if (req.module === 'music.startup.RadioConfig' && req.method === 'GetRadioSceneConfigs') {
+          if (replies.radioConfig instanceof Error) throw replies.radioConfig;
+          return response(200, { code: 0, req_0: { code: 0, data: replies.radioConfig } });
         }
         if (req.module === 'music.radioProxy.MbTrackRadioSvr' && req.method === 'get_radio_track') {
           const payload = replies.guessBatches.length
@@ -735,95 +749,97 @@ function sampleTrack(mid, name, extra = {}) {
   }, extra);
 }
 
-test('推荐能力声明：雷达刷歌与猜你喜欢两个个人频道入口', async () => {
+test('推荐能力声明：猜你喜欢个人频道与模式目录接口', async () => {
   const h = makeHarness();
   assert.equal(typeof h.recs.getDailySongs, 'function');
   assert.equal(typeof h.recs.getFmChannels, 'function');
   assert.equal(typeof h.recs.getRecommendationEntries, 'function');
+  assert.equal(typeof h.recs.getFmOptions, 'function');
   assert.equal(typeof h.recs.getFmTracks, 'function');
   assert.equal(typeof h.recs.reportFmFeedback, 'function');
   const entries = await h.recs.getRecommendationEntries();
-  assert.deepEqual(entries.map((e) => [e.id, e.name, e.personal]), [
-    ['radar', '雷达刷歌', true],
-    ['guess', '猜你喜欢', true],
+  assert.deepEqual(entries.map((e) => [e.id, e.name, e.personal, e.icon]), [
+    ['guess', '猜你喜欢', true, 'heart'],
   ]);
-  assert.deepEqual((await h.recs.getFmChannels()).map((e) => e.id), ['radar', 'guess']);
+  assert.deepEqual((await h.recs.getFmChannels()).map((e) => e.id), ['guess']);
 });
 
-test('每日推荐：带凭证读取目录 202 并转成标准歌曲，未登录明确提示重新登录', async () => {
+test('猜你喜欢模式目录：解析听歌模式与音乐风格，去重过滤无效项并默认选中默认模式', async () => {
   const h = makeHarness();
-  await assert.rejects(() => h.recs.getDailySongs(), /重新登录/);
+  await assert.rejects(() => h.recs.getFmOptions('guess'), /重新登录/);
   await h.auth.smsLogin('13800138000', '123456');
-  h.replies.daily = {
-    code: 0,
-    songlist: [
-      sampleTrack('daily1', '每日一'),
-      sampleTrack('daily1', '重复条目'),
-      sampleTrack('daily2', '每日二', {
-        pay: { pay_play: 1 },
-        file: { size_flac: 1234, size_320mp3: 0 },
-      }),
-      { name: '缺少 mid' },
-    ],
-  };
-  const songs = await h.recs.getDailySongs();
-  assert.deepEqual(songs.map((s) => s.id), ['daily1', 'daily2']);
-  assert.equal(songs[0].title, '每日一');
-  assert.equal(songs[0].durationMs, 201000);
-  assert.equal(songs[0].vip, false);
-  assert.equal(songs[0].coverUrl, 'https://y.qq.com/music/photo_new/T002R300x300M000albdaily1.jpg');
-  assert.equal(songs[1].vip, true);
-  assert.equal(songs[1].quality, 'flac');
-  const req = h.requests.find((r) => r.body.req_0.method === 'uniform_get_Dissinfo');
-  assert.deepEqual(req.body.req_0.param, {
-    dirid: 202, optype: 3, tag: 1, userinfo: 0, pic_dpi: 300,
-  });
+  const catalog = await h.recs.getFmOptions('guess');
+  assert.equal(catalog.subtitle, '晚上好呀');
+  assert.equal(catalog.selectedId, '1000');
+  assert.equal(catalog.groups.length, 2);
+  assert.deepEqual(catalog.groups[0].id, 'mode');
+  assert.equal(catalog.groups[0].title, '听歌模式');
+  assert.equal(catalog.groups[0].layout, 'chips');
+  assert.deepEqual(catalog.groups[0].options.map((o) => [o.id, o.name, o.hint, o.iconUrl]), [
+    ['1001', '探索模式', '探索', 'https://y.qq.com/explore.png'],
+    ['1000', '默认模式', '默认', 'https://y.qq.com/default.png'],
+    ['1002', '熟悉模式', '熟悉', ''],
+  ]);
+  assert.equal(catalog.groups[1].id, 'scene');
+  assert.equal(catalog.groups[1].layout, 'grid');
+  assert.deepEqual(catalog.groups[1].options.map((o) => [o.id, o.name, o.iconUrl]), [
+    ['4056', '动感DJ', 'https://y.qq.com/dj.png'],
+  ]);
+  const req = h.requests.find((r) => r.body.req_0.method === 'GetRadioSceneConfigs');
+  assert.equal(req.body.req_0.module, 'music.startup.RadioConfig');
+  assert.match(req.body.req_0.param.Ext.client_time, /^\d+$/);
   assert.match(req.options.headers.Cookie, /uin=10001/);
 });
 
-test('雷达刷歌：首尾续页按 Page 递增，反馈只推进当前频道游标', async () => {
+test('猜你喜欢模式目录：按服务端选中项优先，目录为空时明确报错，非法频道拒绝', async () => {
   const h = makeHarness();
   await h.auth.smsLogin('13800138000', '123456');
-  h.replies.radarPages = [
-    { VecSongs: [{ Track: sampleTrack('radar1', '雷达一') }, { Track: sampleTrack('radar2', '雷达二') }], HasMore: true },
-    { VecSongs: [{ Track: sampleTrack('radar3', '雷达三') }], HasMore: true },
-  ];
-  const first = await h.recs.getFmTracks('radar');
-  assert.deepEqual(first.items.map((s) => s.id), ['radar1', 'radar2']);
-  assert.equal(first.hasMore, true);
-  const next = await h.recs.reportFmFeedback({ id: 'radar1' }, { mode: 'radar', action: 'play' });
-  assert.deepEqual(next.map((s) => s.id), ['radar3']);
-  const radarReqs = h.requests.filter((r) => r.body.req_0.method === 'GetRadarSong');
-  assert.deepEqual(radarReqs.map((r) => r.body.req_0.param), [
-    { Page: 1, ReqType: 0, FavSongs: [], EntranceSongs: [] },
-    { Page: 2, ReqType: 0, FavSongs: [], EntranceSongs: [] },
-  ]);
-  await assert.rejects(() => h.recs.getFmTracks('unknown'), /不支持的 QQ 音乐 FM 频道/);
+  h.replies.radioConfig.SelectConfigList = [{ Id: 15 }];
+  assert.equal((await h.recs.getFmOptions('guess')).selectedId, '4056');
+  h.replies.radioConfig.TopConfigList = [];
+  h.replies.radioConfig.ConfigList = [];
+  await assert.rejects(() => h.recs.getFmOptions('guess'), /暂时没有可选的听歌模式/);
+  await assert.rejects(() => h.recs.getFmOptions('unknown'), /不支持的 QQ 音乐 FM 频道/);
 });
 
-test('猜你喜欢：调用电台 99 并连续领新批次，反馈按模式续批', async () => {
+test('猜你喜欢取歌：默认电台 99，选中模式或风格时带 ext.scene_id，反馈沿用当前选项', async () => {
   const h = makeHarness();
   await h.auth.smsLogin('13800138000', '123456');
   h.replies.guessBatches = [
     { tracks: [sampleTrack('guess1', '猜一'), sampleTrack('guess2', '猜二')] },
     { tracks: [sampleTrack('guess3', '猜三')] },
+    { tracks: [sampleTrack('guess4', '猜四')] },
   ];
   const first = await h.recs.getFmTracks('guess');
   assert.deepEqual(first.items.map((s) => s.id), ['guess1', 'guess2']);
   assert.equal(first.hasMore, true);
-  const next = await h.recs.reportFmFeedback({ id: 'guess1' }, { mode: 'guess', action: 'play' });
+  const next = await h.recs.reportFmFeedback(
+    { id: 'guess1' },
+    { mode: 'guess', action: 'play', optionId: '1000' },
+  );
   assert.deepEqual(next.map((s) => s.id), ['guess3']);
+  const scene = await h.recs.getFmTracks('guess', '4056');
+  assert.deepEqual(scene.items.map((s) => s.id), ['guess4']);
   const guessReqs = h.requests.filter((r) => r.body.req_0.method === 'get_radio_track');
-  assert.equal(guessReqs.length, 2);
+  assert.equal(guessReqs.length, 3);
   assert.deepEqual(guessReqs[0].body.req_0.param, { id: 99, firstplay: 1, num: 15 });
-  assert.equal(await h.recs.reportFmFeedback({ id: 'x' }, { mode: 'radar-unknown' }).then((v) => v.length), 0);
+  assert.deepEqual(guessReqs[1].body.req_0.param, {
+    id: 99, firstplay: 1, num: 15, ext: { scene_id: '1000' },
+  });
+  assert.deepEqual(guessReqs[2].body.req_0.param, {
+    id: 99, firstplay: 1, num: 15, ext: { scene_id: '4056' },
+  });
+  await assert.rejects(() => h.recs.getFmTracks('guess', 'not-a-pool'), /不支持的听歌模式或音乐风格/);
+  await assert.rejects(() => h.recs.getFmTracks('radar'), /不支持的 QQ 音乐 FM 频道/);
+  assert.equal(await h.recs.reportFmFeedback({ id: 'x' }, { mode: 'radar' }).then((v) => v.length), 0);
 });
 
 test('推荐接口凭证失效统一转为重新登录错误', async () => {
   const h = makeHarness();
   await h.auth.smsLogin('13800138000', '123456');
   h.replies.recommendErrorCode = 1000;
-  await assert.rejects(() => h.recs.getFmTracks('radar'), /重新登录/);
+  await assert.rejects(() => h.recs.getFmOptions('guess'), /重新登录/);
+  await assert.rejects(() => h.recs.getFmTracks('guess', '1000'), /重新登录/);
   await assert.rejects(() => h.recs.getDailySongs(), /重新登录/);
   h.replies.recommendErrorCode = null;
 });
