@@ -27,12 +27,13 @@ function kugouRsaExpected(value) {
   return c.toString(16).padStart(RSA_MODULUS.length, '0').toUpperCase();
 }
 
-function response(payload) {
+function response(payload, headers = {}) {
   const text = JSON.stringify(payload);
+  const map = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
   return {
     ok: true,
     status: 200,
-    headers: { get: () => null },
+    headers: { get: (name) => map[String(name).toLowerCase()] ?? null },
     text: async () => text,
     json: async () => JSON.parse(text),
     bytes: async () => new Uint8Array(Buffer.from(text, 'utf8')),
@@ -46,8 +47,22 @@ function loadPlugin() {
   const replies = {
     registerFail: false,
     register: { status: 1, data: { dfid: 'dfid-server-1' } },
+    registerSeq: [],
     send: { status: 1 },
+    sendSeq: [],
+    sendHeaders: {},
+    riskInfo: { status: 1, data: { v_type: 23, txappid: '197787253' } },
+    riskSubmit: { status: 1 },
     verify: { status: 1, data: { token: 'token-after-sms', userid: '4242', nickname: '测试用户' } },
+  };
+  let lastRegisterPayload = replies.register;
+  const ui = {
+    riskCalls: [],
+    riskResult: { ticket: 'ticket-1', randstr: 'randstr-1' },
+    async riskVerify(txAppId) {
+      this.riskCalls.push(txAppId);
+      return this.riskResult;
+    },
   };
 
   const host = {
@@ -64,10 +79,19 @@ function loadPlugin() {
         }
         if (String(url).includes('/risk/v3/r_register_dev')) {
           if (replies.registerFail) throw new Error('网络连接失败');
-          return response(replies.register);
+          const payload = replies.registerSeq.length ? replies.registerSeq.shift() : replies.register;
+          lastRegisterPayload = payload;
+          return response(payload);
         }
         if (String(url).includes('/v8/send_mobile_code')) {
-          return response(replies.send);
+          const payload = replies.sendSeq.length ? replies.sendSeq.shift() : replies.send;
+          return response(payload, payload && payload.__headers ? payload.__headers : replies.sendHeaders);
+        }
+        if (String(url).includes('/verifyservice/v3/get_verify_info')) {
+          return response(replies.riskInfo);
+        }
+        if (String(url).includes('/v4/verify_user_info')) {
+          return response(replies.riskSubmit);
         }
         if (String(url).includes('/v7/login_by_verifycode')) {
           return response(replies.verify);
@@ -92,7 +116,7 @@ function loadPlugin() {
           // 返回 hex 密文；测试只校验结构，解密桩会按注册响应返回。
           return crypto.createHash('sha256').update(String(value) + String(key) + JSON.stringify(opts || {})).digest('hex');
         },
-        decrypt: async () => JSON.stringify(replies.register),
+        decrypt: async () => JSON.stringify(lastRegisterPayload),
       },
       rsa: {
         encrypt: async () => 'A1B2C3D4',
@@ -122,6 +146,7 @@ function loadPlugin() {
       set: async (key, value) => secrets.set(key, value),
       remove: async (key) => secrets.delete(key),
     },
+    ui,
     sources: {
       registered: null,
       register(r) { this.registered = r; },
@@ -133,7 +158,7 @@ function loadPlugin() {
   new Function('module', 'exports', 'host', pluginCode)(moduleObj, moduleObj.exports, host);
   moduleObj.exports.activate(host);
   const auth = host.sources.registered.capabilities['auth@1'];
-  return { auth, requests, replies, secrets, storage };
+  return { auth, requests, replies, secrets, storage, ui };
 }
 
 test('短信验证码先注册设备指纹，再用 v8 加密接口发送', async () => {
@@ -208,13 +233,93 @@ test('短信验证码发送保留安全验证与错误提示', async () => {
   await assert.rejects(() => auth.sendSmsCode('  '), /请输入手机号/);
 });
 
+test('发码遇 20028 且响应头带 ssa-code 时自动排队人机验证并重试发码', async () => {
+  const { auth, requests, replies, storage, ui } = loadPlugin();
+  replies.sendSeq = [
+    { status: 0, error_code: 20028, data: '请先通过验证' },
+    { status: 1 },
+  ];
+  replies.sendHeaders = { 'SSA-CODE': 'gz_tx_event_abc123' };
+  const ok = await auth.sendSmsCode('13800138000');
+  assert.equal(ok, true);
+  assert.equal(ui.riskCalls.length, 1);
+  assert.deepEqual(ui.riskCalls, ['197787253'], '应把 txappid 交给原生人机验证弹窗');
+
+  const sendReqs = requests.filter((r) => r.url.includes('/v8/send_mobile_code'));
+  assert.equal(sendReqs.length, 2, '验证通过后应自动重试发码一次');
+  const regReq = requests.find((r) => r.url.includes('/risk/v3/r_register_dev'));
+  const infoReq = requests.find((r) => r.url.includes('/verifyservice/v3/get_verify_info'));
+  const submitReq = requests.find((r) => r.url.includes('/v4/verify_user_info'));
+  assert.ok(regReq && infoReq && submitReq);
+  const dev = storage.get('device.v1');
+  assert.equal(infoReq.options.query.dfid, dev.dfid, '风控请求必须沿用发码时的同一设备身份');
+  assert.equal(infoReq.options.query.mid, dev.mid);
+  assert.equal(infoReq.options.query.appid, 3116);
+  assert.equal(infoReq.options.query.clientver, 11440);
+  assert.equal(infoReq.options.headers['User-Agent'], 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi');
+  assert.match(infoReq.options.query.signature, /^[0-9a-f]{32}$/);
+  const infoBody = JSON.parse(infoReq.options.body);
+  assert.equal(infoBody.eventid, 'gz_tx_event_abc123');
+  assert.equal(infoBody.platid, 2);
+  assert.equal(infoBody.rtype, 1);
+
+  const submitUrl = new URL(submitReq.url);
+  assert.equal(submitUrl.protocol, 'https:');
+  assert.equal(submitUrl.hostname, 'verifyservice.kugou.com');
+  assert.equal(submitUrl.pathname, '/v4/verify_user_info');
+  assert.equal(submitReq.options.query.clientver, 11510, '提交验证接口要带 clientver=11510');
+  const submitBody = JSON.parse(submitReq.options.body);
+  assert.equal(submitBody.eventid, 'gz_tx_event_abc123');
+  assert.equal(submitBody.v_type, 23);
+  assert.equal(submitBody.verifycode, 'KGCodeTX|{"ticket":"ticket-1","randstr":"randstr-1","txappid":"197787253"}');
+  assert.match(submitBody.pk, /^[0-9a-f]{256}$/, '风控提交的 pk 与 1.0.2 一致使用小写 hex');
+  assert.equal(submitBody.pk, kugouRsaExpected({ key: 'h'.repeat(16) }).toLowerCase());
+  assert.match(submitBody.params, /^[0-9a-f]+$/);
+});
+
+test('人机验证被取消或 20028 缺少验证事件时给出明确提示', async () => {
+  const { auth, replies, ui } = loadPlugin();
+  replies.send = { status: 0, error_code: 20028 };
+  replies.sendHeaders = { 'ssa-code': 'gz_tx_event_cancel' };
+  ui.riskResult = null;
+  await assert.rejects(() => auth.sendSmsCode('13800138000'), /已取消人机验证/);
+
+  replies.sendHeaders = {};
+  await assert.rejects(() => auth.sendSmsCode('13800138000'), /酷狗风控要求安全验证，但没拿到验证事件/);
+
+  replies.sendHeaders = { 'ssa-code': 'gz_tx_event_x' };
+  replies.riskInfo = { status: 1, data: { v_type: 32 } };
+  ui.riskResult = { ticket: 'ticket-1', randstr: 'randstr-1' };
+  await assert.rejects(() => auth.sendSmsCode('13800138000'), /短信安全验证/);
+});
+
+test('发码返回 20006 时轮换设备身份并重试一次', async () => {
+  const { auth, requests, replies, storage } = loadPlugin();
+  replies.sendSeq = [
+    { status: 0, error_code: 20006, data: '验证码发送失败' },
+    { status: 1 },
+  ];
+  replies.registerSeq = [
+    { status: 1, data: { dfid: 'dfid-server-1' } },
+    { status: 1, data: { dfid: 'dfid-server-2' } },
+  ];
+  const ok = await auth.sendSmsCode('13800138000');
+  assert.equal(ok, true);
+  const sendReqs = requests.filter((r) => r.url.includes('/v8/send_mobile_code'));
+  assert.equal(sendReqs.length, 2);
+  assert.equal(sendReqs[0].options.query.dfid, 'dfid-server-1');
+  assert.equal(sendReqs[1].options.query.dfid, 'dfid-server-2');
+  assert.equal(storage.get('device.v1').dfid, 'dfid-server-2');
+  assert.equal(requests.filter((r) => r.url.includes('/risk/v3/r_register_dev')).length, 2);
+});
+
 test('短信登录与会话续期全部使用 HTTPS，短信登录成功后返回会话', async () => {
   const { auth, requests, secrets } = loadPlugin();
   const session = await auth.smsLogin('13800138000', '123456');
   assert.equal(session.userId, '4242');
   assert.equal(session.nickname, '测试用户');
   assert.equal(session.credentials.token, 'token-after-sms');
-  assert.equal(session.credentials.loginClientVer, 11520);
+  assert.equal(session.credentials.loginClientVer, 11440);
   assert.ok(secrets.get('session'), '登录后应保存会话');
   const regReq = requests.find((r) => r.url.includes('/risk/v3/r_register_dev'));
   assert.ok(regReq, '短信登录前也应确保设备已注册');
@@ -222,12 +327,12 @@ test('短信登录与会话续期全部使用 HTTPS，短信登录成功后返�
   assert.ok(verifyReq, '应调用短信登录接口');
   assert.equal(new URL(verifyReq.url).protocol, 'https:');
   assert.equal(new URL(verifyReq.url).hostname, 'loginserviceretry.kugou.com');
-  assert.equal(verifyReq.options.query.clientver, 11520);
-  assert.match(verifyReq.options.headers['User-Agent'], /-11520-/);
+  assert.equal(verifyReq.options.query.clientver, 11440);
+  assert.match(verifyReq.options.headers['User-Agent'], /-11440-/);
   const verifyBody = JSON.parse(verifyReq.options.body);
-  assert.equal(verifyBody.mobile, '138*****000', '登录请求外层手机号脱敏与发码一致');
+  assert.equal(verifyBody.mobile, '13*****0', '短信登录外层手机号脱敏与 1.0.2 正式版一致：前 2 位 + 后 1 位');
   assert.equal(verifyBody.dfid, 'dfid-server-1');
-  assert.equal(verifyBody.key, crypto.createHash('md5').update('3116LnT6xpN3khm36zse0QzvmgTZ3waWdRSA11520' + verifyBody.clienttime_ms).digest('hex'), '登录 key 必须与 11520 clientver 配套');
+  assert.equal(verifyBody.key, crypto.createHash('md5').update('3116LnT6xpN3khm36zse0QzvmgTZ3waWdRSA11440' + verifyBody.clienttime_ms).digest('hex'), '登录 key 必须与 11440 clientver 配套');
   assert.equal(verifyBody.pk, kugouRsaExpected({ clienttime_ms: verifyBody.clienttime_ms, key: 'h'.repeat(16) }), '短信登录 pk 同样必须右补零');
   assert.ok(!verifyReq.options.body.includes('13800138000'), '登录请求明文不应包含完整手机号');
 
@@ -247,8 +352,8 @@ test('短信登录与会话续期全部使用 HTTPS，短信登录成功后返�
   await auth.refreshSession();
   const smsRefresh = requests.slice(beforeSmsRefresh).find((r) => r.url.includes('/v5/login_by_token'));
   assert.ok(smsRefresh, '短信登录的会话也应能续期');
-  assert.equal(smsRefresh.options.query.clientver, 11520, '短信登录签发的会话续期应沿用 11520');
-  assert.match(smsRefresh.options.headers['User-Agent'], /-11520-/);
+  assert.equal(smsRefresh.options.query.clientver, 11440, '短信登录签发的会话续期应沿用 11440');
+  assert.match(smsRefresh.options.headers['User-Agent'], /-11440-/);
 });
 
 test('酷狗插件源码不包含明文 HTTP 接口地址', () => {

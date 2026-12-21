@@ -23,6 +23,8 @@ module.exports.activate = function (host) {
   var WEB_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt';
   var UA_WEB = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148';
   var LOGIN_USER_HOST = 'https://login-user.kugou.com';
+  var VERIFY_SERVICE_HOST = 'https://verifyservice.kugou.com';
+  var UA_DISCOVERY = 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi';
   var RSA_LITE_MODULUS = 'C40A2D0DA76511F3BB1CC2BBD3AFBD8BEA83B4D6B05B6C13EB8920C53F1AF7679B32BA0D0EDB843240EF1B836EFED3EE240734C14C1399FD6594D16AF22F52525D14D72E0155C6DCC8638D4F7BB94F3A0B1F4C29F991972F2A160A25EB0A9E724336BE7F69BBD319FFAB1C6DD8470B021DC434F3FABA89F4A2A01B33BDBDD08B';
   var KRC_KEY = [0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69];
   var TRACKER_KEY_SALT = '185672dd44712f60bb1736df5a377e82';
@@ -210,7 +212,7 @@ module.exports.activate = function (host) {
     return null;
   }
 
-  async function requestJson(url, opts, what) {
+  async function requestJsonWithMeta(url, opts, what) {
     var res;
     try {
       res = await host.net.fetch(url, opts);
@@ -218,11 +220,36 @@ module.exports.activate = function (host) {
       throw new Error(what + '：' + (e && e.message ? e.message : String(e)));
     }
     if (!res.ok) throw new Error(what + '失败（HTTP ' + res.status + '）');
+    var json;
     try {
-      return await res.json();
+      json = await res.json();
     } catch (e) {
       throw new Error(what + '返回格式异常');
     }
+    return { json: json, res: res };
+  }
+
+  async function requestJson(url, opts, what) {
+    var meta = await requestJsonWithMeta(url, opts, what);
+    return meta.json;
+  }
+
+  function responseHeader(res, name) {
+    if (!res || !res.headers) return '';
+    try {
+      if (typeof res.headers.get === 'function') {
+        var value = res.headers.get(name);
+        if (value != null) return asText(value);
+      }
+    } catch (e) {}
+    var lower = String(name).toLowerCase();
+    if (typeof res.headers === 'object') {
+      var rawKeys = Object.keys(res.headers);
+      for (var i = 0; i < rawKeys.length; i++) {
+        if (rawKeys[i].toLowerCase() === lower) return asText(res.headers[rawKeys[i]]);
+      }
+    }
+    return '';
   }
 
   async function tryJson(url, opts) {
@@ -404,16 +431,136 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
     return digits;
   }
 
-  async function sendSmsCode(mobile) {
-    var phone = asText(mobile).replace(/\s+/g, '');
-    if (!phone) throw new Error('请输入手机号');
-    // 发码前先匿名登记设备指纹，拿服务端签发的 dfid；缺设备指纹的新设备很容易被风控返回 20028。
-    var dev;
-    try {
-      dev = await ensureDeviceRegistered(null);
-    } catch (e) {
-      dev = await loadDevice();
+  // 与 1.0.2 正式版短信登录保持一致：手机号外层只保留前 2 位和最后 1 位。
+  function maskSmsLoginMobile(phone) {
+    var digits = asText(phone).replace(/\s+/g, '');
+    if (digits.length === 11) {
+      return digits.substring(0, 2) + '*****' + digits.substring(10, 11);
     }
+    return maskMobile(digits);
+  }
+
+  function riskEventId(json, res) {
+    var data = json && typeof json === 'object' ? json.data : null;
+    var candidates = [
+      responseHeader(res, 'ssa-code'),
+      responseHeader(res, 'ssa'),
+      responseHeader(res, 'ssacode'),
+      json && json.ssaCode,
+      json && json.ssa_code,
+      data && typeof data === 'object' ? data.ssaCode : null,
+      data && typeof data === 'object' ? data.ssa_code : null
+    ];
+    return firstText(candidates);
+  }
+
+  async function riskPost(hostName, pathName, bodyObject, extraParams, dev) {
+    var clienttime = unixNow();
+    var bodyText = JSON.stringify(bodyObject);
+    var params = {
+      dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID,
+      clientver: CLIENT_VER, clienttime: clienttime
+    };
+    extend(params, extraParams || {});
+    params.signature = await signSorted(ANDROID_SALT, params, bodyText);
+    var meta = await requestJsonWithMeta(hostName + pathName, {
+      method: 'POST', query: params,
+      headers: {
+        'User-Agent': UA_DISCOVERY,
+        'Content-Type': 'application/json',
+        dfid: dev.dfid, mid: dev.mid, clienttime: String(clienttime),
+        'kg-rc': '1', 'kg-thash': '5d816a0', 'kg-rec': '1',
+        'kg-rf': 'B9EDA08A64250DEFFBCADDEE00F8F25F'
+      },
+      body: bodyText, timeout: 12000
+    }, '安全验证');
+    var json = meta.json;
+    if (!json || asInt(json.status) !== 1) {
+      var code = asInt(json && json.error_code);
+      var detail = json && json.data;
+      var text = typeof detail === 'string' && detail
+        ? detail
+        : asText(json && json.msg) || '安全验证请求失败';
+      var err = new Error(text + (code ? '（' + code + '）' : ''));
+      err.riskErrorCode = code;
+      throw err;
+    }
+    return json;
+  }
+
+  async function fetchRiskVerifyInfo(eventId, dev) {
+    var json = await riskPost(GW, '/verifyservice/v3/get_verify_info', {
+      eventid: eventId, userid: 0, platid: 2, rtype: 1, wasm: 1,
+      i: '', sid: '', edt: ''
+    }, {}, dev);
+    var data = json && typeof json.data === 'object' && json.data ? json.data : {};
+    var type = asInt(data.v_type) || 23;
+    var txAppId = asText(data.txappid);
+    return { type: type, txAppId: txAppId };
+  }
+
+  async function submitRiskVerification(eventId, type, verifyCode, dev) {
+    var randomKey = (await randomDeviceString(16)).toLowerCase();
+    var realKey = await md5Hex(randomKey);
+    var plain = type === 32 ? JSON.stringify({ code: verifyCode }) : '{}';
+    var encrypted = await host.crypto.aes.encrypt(plain, realKey, {
+      iv: realKey.substring(realKey.length - 16), output: 'hex'
+    });
+    var pk = await rsaKugouProof({ key: randomKey });
+    var body = {
+      eventid: eventId, userid: 0, platid: 2, v_type: type, wasm: 1,
+      i: '', sid: '', edt: '',
+      pk: String(pk).toLowerCase(), params: encrypted
+    };
+    if (type === 32) body.code = verifyCode;
+    else body.verifycode = verifyCode;
+    await riskPost(VERIFY_SERVICE_HOST, '/v4/verify_user_info', body, { clientver: 11510 }, dev);
+  }
+
+  async function completeRiskVerification(eventId, dev) {
+    var info = await fetchRiskVerifyInfo(eventId, dev);
+    if (info.type === 23 && info.txAppId) {
+      if (!host.ui || typeof host.ui.riskVerify !== 'function') {
+        throw new Error('酷狗要求人机验证，当前 App 版本不支持，请更新 App 或改用扫码登录');
+      }
+      var result;
+      try {
+        result = await host.ui.riskVerify(info.txAppId);
+      } catch (e) {
+        var reason = e && e.message ? e.message : String(e);
+        throw new Error('人机验证未完成：' + reason);
+      }
+      if (!result) throw new Error('已取消人机验证');
+      var ticket = asText(result.ticket);
+      var randstr = asText(result.randstr);
+      if (!ticket || !randstr) throw new Error('人机验证没有返回有效凭证，请重试');
+      var verifyCode = 'KGCodeTX|' + JSON.stringify({
+        ticket: ticket, randstr: randstr, txappid: info.txAppId
+      });
+      await submitRiskVerification(eventId, info.type, verifyCode, dev);
+      return;
+    }
+    if (info.type === 32) {
+      throw new Error('酷狗要求短信安全验证，请改用扫码登录或稍后再试');
+    }
+    throw new Error('酷狗要求的安全验证方式暂不支持（类型 ' + info.type + '），请改用扫码登录');
+  }
+
+  async function rotateDevice() {
+    var fresh = {
+      dfid: await randomDeviceString(24),
+      mid: await randomDeviceString(32),
+      registered: false
+    };
+    saveDevice(fresh);
+    try {
+      return await ensureDeviceRegistered(null);
+    } catch (e) {
+      return fresh;
+    }
+  }
+
+  async function postSendSmsCode(phone, dev) {
     var nowMs = Date.now();
     var nowSec = Math.floor(nowMs / 1000);
     var randomKey = (await randomDeviceString(16)).toLowerCase();
@@ -434,7 +581,7 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
       clientver: LOGIN_SMS_CLIENT_VER, clienttime: nowSec, token: '', userid: '0'
     };
     query.signature = await signSorted(ANDROID_SALT, query, bodyText);
-    var json = await requestJson(LOGIN_SMS_HOST + '/v8/send_mobile_code', {
+    return await requestJsonWithMeta(LOGIN_SMS_HOST + '/v8/send_mobile_code', {
       method: 'POST', query: query,
       headers: {
         'User-Agent': UA_LOGIN_SMS,
@@ -445,16 +592,47 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
       },
       body: bodyText, timeout: 12000
     }, '验证码发送');
-    var status = asInt(json && json.status);
-    var errorCode = asInt(json && json.error_code);
-    if (status !== 1) {
+  }
+
+  async function sendSmsCode(mobile) {
+    var phone = asText(mobile).replace(/\s+/g, '');
+    if (!phone) throw new Error('请输入手机号');
+    // 发码前先匿名登记设备指纹，拿服务端签发的 dfid；缺设备指纹的新设备很容易被风控返回 20028。
+    var dev;
+    try {
+      dev = await ensureDeviceRegistered(null);
+    } catch (e) {
+      dev = await loadDevice();
+    }
+    var rotated = false;
+    var afterRisk = false;
+    while (true) {
+      var meta = await postSendSmsCode(phone, dev);
+      var json = meta.json;
+      var status = asInt(json && json.status);
+      if (status === 1) return true;
+      var errorCode = asInt(json && json.error_code);
+      var eventId = riskEventId(json, meta.res);
+      if (eventId && (errorCode === 20028 || status === 0) && !afterRisk) {
+        await completeRiskVerification(eventId, dev);
+        afterRisk = true;
+        continue;
+      }
+      if (errorCode === 20006 && !rotated) {
+        // 旧持久化设备可能已被风控标记：换一套新设备身份重试一次。
+        rotated = true;
+        afterRisk = false;
+        dev = await rotateDevice();
+        continue;
+      }
       if (errorCode === 20028) {
-        throw new Error('酷狗风控要求安全验证，短信接口未返回可打开的验证页面，请改用扫码登录');
+        throw new Error(afterRisk
+          ? '安全验证未通过，请重新发送验证码'
+          : '酷狗风控要求安全验证，但没拿到验证事件，请稍后重试或改用扫码登录');
       }
       var msg = asText(json && (json.error || json.msg || (typeof json.data === 'string' ? json.data : '')));
       throw new Error(msg || ('验证码发送失败（' + (errorCode || '未知错误') + '），号码或频率可能被限制'));
     }
-    return true;
   }
 
   async function smsLogin(mobile, code) {
@@ -470,7 +648,7 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
       realKey,
       { iv: realKey.substring(realKey.length - 16), output: 'hex' }
     );
-    var masked = maskMobile(phone);
+    var masked = maskSmsLoginMobile(phone);
     var dev = await loadDevice();
     try {
       dev = await ensureDeviceRegistered(null);
@@ -480,18 +658,18 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
       plat: 1, support_multi: 1,
       t1: await liteT1(dateTime), t2: await liteT2(dev, dateTime),
       clienttime_ms: dateTime, mobile: masked,
-      key: await loginSaltKey(dateTime, LOGIN_SMS_CLIENT_VER), pk: String(pk).toUpperCase(),
+      key: await loginSaltKey(dateTime, CLIENT_VER), pk: String(pk).toUpperCase(),
       params: encrypted, dfid: dev.dfid, dev: await devOf(dev), gitversion: LOGIN_GIT
     };
     var query = {
       dfid: dev.dfid, mid: dev.mid, uuid: '-', appid: APP_ID,
-      clientver: LOGIN_SMS_CLIENT_VER, clienttime: unixNow()
+      clientver: CLIENT_VER, clienttime: unixNow()
     };
     var bodyText = JSON.stringify(body);
     query.signature = await signSorted(ANDROID_SALT, query, bodyText);
     var json = await requestJson(LOGIN_SERVICE_HOST + '/v7/login_by_verifycode', {
       method: 'POST', query: query,
-      headers: { 'User-Agent': UA_LOGIN_SMS, 'support-calm': '1' },
+      headers: { 'User-Agent': UA_ANDROID, 'support-calm': '1' },
       body: bodyText, timeout: 15000
     }, '短信登录');
     var data = json && json.data;
@@ -523,7 +701,7 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
       token: token, userid: userid, nickname: nickname || '',
       avatar: avatar || '', dfid: dev.dfid, mid: dev.mid,
       registered: dev.registered === true,
-      loginClientVer: LOGIN_SMS_CLIENT_VER,
+      loginClientVer: CLIENT_VER,
       vipType: null, membershipLabel: '', isMember: null, expireAtMs: null
     };
     await refreshVipIntoSession(sessionCache);
