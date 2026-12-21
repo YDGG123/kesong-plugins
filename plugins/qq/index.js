@@ -1,14 +1,69 @@
 'use strict';
 
-// 可颂官方插件：QQ 音乐（搜索 / vkey 取流 / 歌词）。
+// 可颂官方插件：QQ 音乐（搜索 / 取流 / 歌词 / 账号资料库与云端写入）。
+// 扫码登录与账号接口按 yakult-green-tea/qq-music-api（MIT，原作者 Rain120）的协议实现移植，
+// 只保留可颂需要的微信扫码、手机 QQ 扫码、资料库读写，不依赖外部服务。
 module.exports.activate = function (host) {
   var SOURCE_ID = 'qq';
   var UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Mobile/15E148 Safari/604.1';
+  var UA_BROWSER = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+  var UA_ANDROID = 'QQMusic 14090008(android 10)';
   var REFERER = 'https://y.qq.com/';
   var GUID = '10000';
   var SEARCH = 'https://c.y.qq.com/soso/fcgi-bin/search_cp';
   var VKEY = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
+  var MUSICU = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
   var LYRIC = 'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg';
+  var QIMEI_URL = 'https://api.tencentmusic.com/tme/trpc/proxy';
+  var QIMEI_SECRET = 'ZdJqM15EeO2zWc08';
+  var QIMEI_APP_KEY = '0AND0HD6FE4HY80F';
+  var QIMEI_RSA_MODULUS_HEX =
+    'c4231830a2eb5fc2827170641e79d80fec51bda9a22e4b4ab37d1f205a4ae44d928cda25879f66a3429051663312a12' +
+    '7faf8a246bdaaf63918417e90d7c95b5908aa6a2d0f852e4a6770294a548ac1c2fe8f1f252fb826f4ac86ab9a00e7ce4' +
+    '7d002a56e7c4b51eb889acc60ca6adbc9f72e81f4d31b1dd7464805264530ab1d';
+  var QIMEI_TTL_MS = 24 * 60 * 60 * 1000;
+  var ANDROID_CT = 11;
+  var ANDROID_VERSION = 14090008;
+  var ANDROID_VERSION_NAME = '14.9.0.8';
+  var CHANNEL_ID = '10003505';
+  var PACKAGE_ID = 'com.tencent.qqmusic';
+  var PTLOGIN_HOST = 'https://xui.ptlogin2.qq.com';
+  var PTLOGIN_APP_ID = '716027609';
+  var CONNECT_CLIENT_ID = '100497308';
+  var QQ_LOGIN_JUMP = 'https://graph.qq.com/oauth2.0/login_jump';
+  var QQ_AUTHORIZE = 'https://graph.qq.com/oauth2.0/authorize';
+  var QQ_REDIRECT = 'https://y.qq.com/portal/wx_redirect.html';
+  var WECHAT_APP_ID = 'wx48db31d50e334801';
+  var WECHAT_CONNECT = 'https://open.weixin.qq.com/connect/qrconnect';
+  var WECHAT_IMAGE = 'https://open.weixin.qq.com/connect/qrcode/';
+  var WECHAT_POLL = 'https://lp.open.weixin.qq.com/connect/l/qrconnect';
+  var WECHAT_REDIRECT_URI = 'https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/';
+  var WECHAT_STYLE_HREF = 'https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect';
+  var FAVORITE_JSON = {
+    iVipFlag: true, iSuperVip: true, iNewSuperVip: true, iNewVip: true,
+    HugeVip: true, AdVipFlag: true, AdActiveFlag: true, AdSigned: true,
+    MainAdsFreeEndTs: true, OverseaFlag: true, iYellowVip: true,
+    iMusicLevel: true, iCurLevel: true, UnionFreeEndTs: true, SongTiyanEndts: true
+  };
+  var CREDENTIAL_REJECT_CODES = [1000, 104400, 104401];
+
+  var sessionCache = null;
+  var deviceCache = null;
+  var playlistMap = null;
+  var qrMethodMap = {};
+
+  // ---------- 基础工具 ----------
+
+  function extend(target) {
+    for (var i = 1; i < arguments.length; i++) {
+      var src = arguments[i];
+      if (!src) continue;
+      for (var k in src) {
+        if (Object.prototype.hasOwnProperty.call(src, k) && src[k] !== undefined) target[k] = src[k];
+      }
+    }
+    return target;
+  }
 
   function asInt(v) {
     if (typeof v === 'number' && isFinite(v)) return Math.trunc(v);
@@ -16,16 +71,1628 @@ module.exports.activate = function (host) {
     return isNaN(n) ? 0 : n;
   }
 
+  function intOrNull(v) {
+    if (typeof v === 'number' && isFinite(v)) return Math.trunc(v);
+    if (typeof v === 'string' && v.trim() !== '') {
+      var n = parseInt(v, 10);
+      return isNaN(n) ? null : n;
+    }
+    return null;
+  }
+
+  function asText(v) {
+    if (v == null) return '';
+    return String(v).trim();
+  }
+
   function nonEmpty(v) {
-    var text = String(v == null ? '' : v).trim();
+    var text = asText(v);
     return text || null;
   }
 
-  function qualityOf(raw) {
-    if (asInt(raw.sizeflac) > 0) return 'flac';
-    if (asInt(raw.size320) > 0) return '320k';
+  function firstText(list) {
+    for (var i = 0; i < list.length; i++) {
+      var text = asText(list[i]);
+      if (text) return text;
+    }
+    return '';
+  }
+
+  function httpsImage(url) {
+    var text = asText(url);
+    if (!text) return null;
+    if (!/^https?:\/\//i.test(text)) return null;
+    return text.replace(/^http:\/\//i, 'https://');
+  }
+
+  function clampInt(v, min, max, fallback) {
+    var n = intOrNull(v);
+    if (n == null) n = fallback;
+    return Math.max(min, Math.min(max, n));
+  }
+
+  async function md5Hex(text) {
+    return await host.crypto.md5(String(text), 'hex');
+  }
+
+  async function randomHex(length) {
+    var bytes = await host.crypto.randomBytes(Math.ceil(length / 2));
+    return (await host.codec.hex.encode(bytes)).slice(0, length);
+  }
+
+  async function randomDigits(length) {
+    var bytes = await host.crypto.randomBytes(length);
+    var out = '';
+    for (var i = 0; i < length; i++) out += String(bytes[i] % 10);
+    return out;
+  }
+
+  function pageOf(items, total, hasMore) {
+    return { items: items, total: total == null ? items.length : total, hasMore: hasMore === true };
+  }
+
+  function buildQuery(params) {
+    var parts = [];
+    for (var k in params) {
+      if (!Object.prototype.hasOwnProperty.call(params, k) || params[k] === undefined) continue;
+      parts.push(encodeURIComponent(String(k)) + '=' + encodeURIComponent(String(params[k])));
+    }
+    return parts.join('&');
+  }
+
+  function buildUrl(base, params) {
+    var q = buildQuery(params || {});
+    return q ? base + '?' + q : base;
+  }
+
+  function parseUrl(url) {
+    var text = asText(url);
+    var m = /^(https?):\/\/([^\/?#]+)([^?#]*)(?:\?([^#]*))?/.exec(text);
+    if (!m) return null;
+    return { scheme: m[1].toLowerCase(), host: m[2].toLowerCase(), path: m[3] || '/', query: m[4] || '' };
+  }
+
+  function queryParam(query, name) {
+    var parts = String(query || '').split('&');
+    for (var i = 0; i < parts.length; i++) {
+      var idx = parts[i].indexOf('=');
+      var key = idx >= 0 ? parts[i].slice(0, idx) : parts[i];
+      if (key !== name) continue;
+      var raw = idx >= 0 ? parts[i].slice(idx + 1) : '';
+      try { return decodeURIComponent(raw); } catch (e) { return raw; }
+    }
+    return null;
+  }
+
+  function hash33(value, initial) {
+    var result = initial || 0;
+    var text = String(value || '');
+    for (var i = 0; i < text.length; i++) result += (result << 5) + text.charCodeAt(i);
+    return result & 0x7fffffff;
+  }
+
+  function setCookieMap(res) {
+    var raw = '';
+    try {
+      raw = res && res.headers && res.headers.get ? res.headers.get('set-cookie') : '';
+    } catch (e) {}
+    var map = {};
+    if (!raw) return map;
+    var parts = String(raw).split(/,\s*(?=[A-Za-z0-9_\-]+=)/);
+    for (var i = 0; i < parts.length; i++) {
+      var first = parts[i].split(';')[0];
+      var idx = first.indexOf('=');
+      if (idx <= 0) continue;
+      var name = first.slice(0, idx).trim();
+      var value = first.slice(idx + 1).trim();
+      if (name && !map[name]) map[name] = value;
+    }
+    return map;
+  }
+
+  function responseCookie(res, name) {
+    var map = setCookieMap(res);
+    return map[name] || '';
+  }
+
+  function imageMagic(bytes) {
+    if (!bytes || bytes.length < 8) return '';
+    var head = '';
+    for (var i = 0; i < Math.min(8, bytes.length); i++) head += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
+    if (head.indexOf('89504e470d0a1a0a') === 0) return 'image/png';
+    if (head.indexOf('ffd8ff') === 0) return 'image/jpeg';
+    return '';
+  }
+
+  function isCredentialRejected(err) {
+    if (!err) return false;
+    var code = intOrNull(err.qqCode);
+    return code != null && CREDENTIAL_REJECT_CODES.indexOf(code) >= 0;
+  }
+
+  function qqError(message, code, global) {
+    var err = new Error(message);
+    err.qqCode = code;
+    err.qqGlobal = global;
+    return err;
+  }
+
+  function authRequired(code, global) {
+    var err = host.sources.error('auth-required', 'QQ 音乐登录已失效，请重新登录');
+    if (code != null) err.qqCode = code;
+    if (global != null) err.qqGlobal = global;
+    return err;
+  }
+
+  // ---------- 会话缓存 ----------
+
+  async function readStoredSession() {
+    try {
+      var raw = await host.secrets.get('session');
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && parsed.credential && parsed.credential.musickey && parsed.userid) {
+        return parsed;
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  async function ensureSession() {
+    if (sessionCache) return sessionCache;
+    var s = await readStoredSession();
+    if (s) {
+      sessionCache = s;
+      if (s.device && typeof s.device === 'object') deviceCache = s.device;
+    }
+    return sessionCache;
+  }
+
+  async function saveSessionState(session) {
+    sessionCache = session;
+    if (session && session.device) {
+      deviceCache = session.device;
+      try { host.storage.set('device.v1', session.device); } catch (e) {}
+    }
+    try {
+      if (session) await host.secrets.set('session', JSON.stringify(session));
+    } catch (e) {}
+  }
+
+  async function requireSession() {
+    var s = await ensureSession();
+    if (!s || !s.credential || !s.credential.musickey || !s.userid) throw authRequired();
+    return s;
+  }
+
+  function currentSession() {
+    return sessionCache;
+  }
+
+  // ---------- 设备与 QIMEI ----------
+
+  function loadStoredDevice() {
+    try {
+      var d = host.storage.get('device.v1');
+      if (d && typeof d === 'object' && d.androidId && d.openUdid && d.imei) return d;
+    } catch (e) {}
+    return null;
+  }
+
+  async function createDevice() {
+    var imeiDigits = await randomDigits(14);
+    var digits = [];
+    var sum = 0;
+    for (var i = 0; i < 14; i++) {
+      var digit = parseInt(imeiDigits.charAt(i), 10);
+      if (i % 2 === 1) digit = digit * 2 > 9 ? digit * 2 - 9 : digit * 2;
+      sum += digit;
+      digits.push(digit);
+    }
+    digits.push((10 - (sum % 10)) % 10);
+    var imei = '';
+    for (var j = 0; j < digits.length; j++) imei += String(digits[j]);
+    return {
+      display: 'QMAPI.' + (await randomDigits(6)) + '.001',
+      product: 'iarim',
+      device: 'sagit',
+      board: 'eomam',
+      model: 'MI 6',
+      fingerprint: 'xiaomi/iarim/sagit:10/eomam.200122.001/' + (await randomDigits(7)) + ':user/release-keys',
+      procVersion: 'Linux 5.4.0-54-generic-' + (await randomHex(8)) + ' (android-build@google.com)',
+      imei: imei,
+      brand: 'Xiaomi',
+      androidId: await randomHex(16),
+      openUdid: await randomHex(32),
+      osRelease: '10',
+      sdk: 29,
+      qimei: '',
+      qimei36: '',
+      qimeiSavedAt: 0,
+      sessionUid: '',
+      sessionSid: '',
+      sessionVkey: 0
+    };
+  }
+
+  async function ensureDevice() {
+    if (deviceCache && deviceCache.androidId) return deviceCache;
+    var stored = loadStoredDevice();
+    deviceCache = stored || (await createDevice());
+    try { host.storage.set('device.v1', deviceCache); } catch (e) {}
+    return deviceCache;
+  }
+
+  function persistDevice(device) {
+    deviceCache = device;
+    try { host.storage.set('device.v1', device); } catch (e) {}
+    if (sessionCache) {
+      sessionCache.device = device;
+      try { host.storage.set('device.v1', device); } catch (e) {}
+    }
+  }
+
+  async function buildBeaconId(nowMs) {
+    var iso = new Date(nowMs).toISOString();
+    var month = iso.slice(0, 7) + '-01';
+    var first = await randomDigits(6);
+    var second = await randomDigits(9);
+    var dated = { 1: 1, 2: 1, 13: 1, 14: 1, 17: 1, 18: 1, 21: 1, 22: 1, 25: 1, 26: 1, 29: 1, 30: 1, 33: 1, 34: 1, 37: 1, 38: 1 };
+    var fields = [];
+    for (var key = 1; key <= 40; key++) {
+      if (dated[key]) fields.push('k' + key + ':' + month + first + '.' + second);
+      else if (key === 3) fields.push('k3:0000000000000000');
+      else if (key === 4) fields.push('k4:' + (await randomHex(16)).replace(/0/g, '1'));
+      else {
+        var b = await host.crypto.randomBytes(2);
+        fields.push('k' + key + ':' + (((b[0] << 8) | b[1]) % 10000));
+      }
+    }
+    return fields.join(';') + ';';
+  }
+
+  async function buildQimeiPayload(device, nowMs) {
+    var b = await host.crypto.randomBytes(2);
+    var offsetSec = ((b[0] << 8) | b[1]) % 14401;
+    var uptime = new Date(nowMs - offsetSec * 1000).toISOString().replace('T', ' ').slice(0, 19);
+    var reserved = {
+      harmony: '0', clone: '0', containe: '',
+      oz: 'UhYmelwouA+V2nPWbOvLTgN2/m8jwGB+yUB5v9tysQg=',
+      oo: 'Xecjt+9S1+f8Pz2VLSxgpw==', kelong: '0', uptimes: uptime,
+      multiUser: '0', bod: device.brand, dv: device.device, firstLevel: '',
+      manufact: device.brand, name: device.model, host: 'se.infra', kernel: device.procVersion
+    };
+    return {
+      androidId: device.androidId, platformId: 1, appKey: QIMEI_APP_KEY,
+      appVersion: ANDROID_VERSION_NAME, beaconIdSrc: await buildBeaconId(nowMs),
+      brand: device.brand, channelId: CHANNEL_ID, cid: '', imei: device.imei,
+      imsi: '', mac: '', model: device.model, networkType: 'unknown', oaid: '',
+      osVersion: 'Android ' + device.osRelease + ',level ' + device.sdk,
+      qimei: '', qimei36: '', sdkVersion: '1.2.13.6', targetSdkVersion: '33',
+      audit: '', userId: '{}', packageId: PACKAGE_ID, deviceType: 'Phone',
+      sdkName: '', reserved: JSON.stringify(reserved)
+    };
+  }
+
+  async function rsaEncryptQimei(bytes) {
+    var k = QIMEI_RSA_MODULUS_HEX.length / 2;
+    if (bytes.length > k - 11) throw new Error('QIMEI key 过长');
+    var padLen = k - bytes.length - 3;
+    var pad = [];
+    while (pad.length < padLen) {
+      var batch = await host.crypto.randomBytes(padLen - pad.length);
+      for (var i = 0; i < batch.length && pad.length < padLen; i++) {
+        if (batch[i] !== 0) pad.push(batch[i]);
+      }
+    }
+    var headHex = '0002';
+    for (var p = 0; p < pad.length; p++) headHex += (pad[p] < 16 ? '0' : '') + pad[p].toString(16);
+    var msgHex = await host.codec.hex.encode(bytes);
+    var blockHex = headHex + '00' + msgHex;
+    var out = await host.crypto.rsa.encrypt({ hex: blockHex }, QIMEI_RSA_MODULUS_HEX, { padding: 'none', output: 'hex' });
+    var hex = String(out || '').toLowerCase();
+    while (hex.length < k * 2) hex = '0' + hex;
+    return await host.codec.base64.encode({ hex: hex });
+  }
+
+  async function qimeiRequest(device, signedAtMs) {
+    var cryptKey = await randomHex(16);
+    var nonce = await randomHex(16);
+    var timestamp = Math.floor(signedAtMs / 1000);
+    var key = await rsaEncryptQimei(await host.codec.utf8.encode(cryptKey));
+    var plain = JSON.stringify(await buildQimeiPayload(device, signedAtMs));
+    var params = await host.crypto.aes.encrypt(await host.codec.utf8.encode(plain), cryptKey, {
+      mode: 'cbc', iv: cryptKey, padding: true, output: 'base64'
+    });
+    var extra = '{"appKey":"' + QIMEI_APP_KEY + '"}';
+    var sign = await md5Hex('qimei_qq_androidpzAuCmaFAaFaHrdakPjLIEqKrGnSOOvH' + String(timestamp));
+    var body = {
+      app: 0,
+      os: 1,
+      qimeiParams: {
+        key: key, params: params, time: String(timestamp), nonce: nonce,
+        sign: await md5Hex(key + params + String(timestamp * 1000) + nonce + QIMEI_SECRET + extra),
+        extra: extra
+      }
+    };
+    var res = await host.net.fetch(QIMEI_URL, {
+      method: 'POST',
+      headers: {
+        method: 'GetQimei',
+        service: 'trpc.tme_datasvr.qimeiproxy.QimeiProxy',
+        appid: 'qimei_qq_android',
+        sign: sign,
+        timestamp: String(timestamp)
+      },
+      userAgent: 'QQMusic',
+      json: body,
+      timeout: 12000,
+      cookies: false
+    });
+    var text = await res.text();
+    var outer = null;
+    try { outer = JSON.parse(text); } catch (e) { outer = null; }
+    var inner = outer && outer.data;
+    if (typeof inner === 'string') {
+      try { inner = JSON.parse(inner); } catch (e) { inner = null; }
+    }
+    var data = inner && typeof inner === 'object' ? inner.data : null;
+    var date = null;
+    try { date = res.headers.get('date'); } catch (e) {}
+    var serverAt = date ? Date.parse(date) : NaN;
+    return {
+      ok: res.ok,
+      qimei: data && data.q16 ? String(data.q16) : '',
+      qimei36: data && data.q36 ? String(data.q36) : '',
+      outerCode: outer ? intOrNull(outer.code) : null,
+      innerCode: inner ? intOrNull(inner.code) : null,
+      skewMs: isFinite(serverAt) ? serverAt - signedAtMs : null
+    };
+  }
+
+  async function ensureQimei(device, force) {
+    if (!device) return false;
+    var now = Date.now();
+    if (!force && device.qimei && device.qimei36 && device.qimeiSavedAt && now - device.qimeiSavedAt < QIMEI_TTL_MS) return false;
+    if (!force && device.qimeiFailAt && now - device.qimeiFailAt < 5 * 60 * 1000) return false;
+    try {
+      var r = await qimeiRequest(device, now);
+      if ((!r.qimei || !r.qimei36) && r.skewMs != null && Math.abs(r.skewMs) > 60 * 1000) {
+        r = await qimeiRequest(device, now + r.skewMs);
+      }
+      if (!r.qimei || !r.qimei36) {
+        device.qimeiFailAt = now;
+        persistDevice(device);
+        return false;
+      }
+      device.qimei = r.qimei;
+      device.qimei36 = r.qimei36;
+      device.qimeiSavedAt = now;
+      device.qimeiFailAt = 0;
+      persistDevice(device);
+      return true;
+    } catch (e) {
+      device.qimeiFailAt = now;
+      persistDevice(device);
+      return false;
+    }
+  }
+
+  function userIdOf(credential) {
+    if (!credential || typeof credential !== 'object') return '';
+    var sid = asText(credential.str_musicid);
+    var mid = asText(credential.musicid);
+    if (sid && sid !== '0') return sid;
+    if (mid && mid !== '0') return mid;
+    return sid || mid;
+  }
+
+  function credentialCookieHeader(credential) {
+    var uid = userIdOf(credential);
+    var key = asText(credential && credential.musickey);
+    return 'uin=' + uid + '; qqmusic_uin=' + uid + '; qm_keyst=' + key + '; qqmusic_key=' + key;
+  }
+
+  function buildAndroidComm(device, credential, overrides) {
+    var comm = {
+      ct: ANDROID_CT, cv: ANDROID_VERSION, v: ANDROID_VERSION, chid: CHANNEL_ID,
+      tmeAppID: 'qqmusic', QIMEI: device.qimei || '', QIMEI36: device.qimei36 || '',
+      OpenUDID: device.openUdid, udid: device.openUdid, OpenUDID2: device.openUdid,
+      aid: device.androidId, os_ver: device.osRelease, phonetype: device.model,
+      devicelevel: String(device.sdk), newdevicelevel: String(device.sdk), rom: device.fingerprint
+    };
+    if (device.sessionUid) comm.uid = device.sessionUid;
+    if (device.sessionSid) comm.sid = device.sessionSid;
+    if (credential) {
+      comm.qq = userIdOf(credential);
+      comm.authst = credential.musickey;
+      comm.tmeLoginType = intOrNull(credential.loginType) || 1;
+    }
+    return extend(comm, overrides || {});
+  }
+
+  async function callMusicuRaw(moduleName, method, param, credential, overrides, timeout) {
+    var device = await ensureDevice();
+    if (!device.qimei || !device.qimei36) await ensureQimei(device, false);
+    var headers = { 'User-Agent': 'QQMusic ' + ANDROID_VERSION + '(android ' + device.osRelease + ')' };
+    if (credential) headers.Cookie = credentialCookieHeader(credential);
+    var body = {
+      comm: buildAndroidComm(device, credential, overrides || {}),
+      req_0: { module: moduleName, method: method, param: param || {} }
+    };
+    var res;
+    try {
+      res = await host.net.fetch(MUSICU, {
+        method: 'POST', headers: headers, json: body, timeout: timeout || 18000, cookies: false
+      });
+    } catch (e) {
+      throw new Error('QQ 音乐接口请求失败：' + (e && e.message ? e.message : String(e)));
+    }
+    if (!res.ok) throw new Error('QQ 音乐接口失败（HTTP ' + res.status + '）');
+    var text = await res.text();
+    var json = null;
+    try { json = JSON.parse(text); } catch (e) { json = null; }
+    if (!json || typeof json !== 'object') throw new Error('QQ 音乐接口返回格式异常');
+    var globalCode = intOrNull(json.code);
+    var item = json.req_0 && typeof json.req_0 === 'object' ? json.req_0 : null;
+    var code = item ? intOrNull(item.code) : null;
+    if (globalCode !== 0 || !item || code !== 0 || !item.data) {
+      var err = qqError('QQ 音乐接口返回失败（' + (code != null ? code : (globalCode != null ? globalCode : '未知')) + '）',
+        code != null ? code : globalCode, globalCode);
+      if (isCredentialRejected(err)) throw authRequired(err.qqCode, err.qqGlobal);
+      throw err;
+    }
+    return { data: item.data, text: text };
+  }
+
+  async function callMusicu(moduleName, method, param, credential, overrides, timeout) {
+    var raw = await callMusicuRaw(moduleName, method, param, credential, overrides, timeout);
+    return raw.data;
+  }
+
+  async function refreshAndroidSession(device) {
+    try {
+      var data = await callMusicu('music.getSession.session', 'GetSession', {
+        uid: device.sessionUid || '', vkey: 0, caller: 0
+      }, null, null, 12000);
+      var sess = data && typeof data === 'object' ? data.session : null;
+      if (sess && sess.uid && sess.sid) {
+        device.sessionUid = asText(sess.uid);
+        device.sessionSid = asText(sess.sid);
+        device.sessionVkey = sess.vkey;
+        persistDevice(device);
+      }
+    } catch (e) {}
+  }
+
+  async function prepareDeviceSoft() {
+    var device = await ensureDevice();
+    await ensureQimei(device, false);
+    if (!device.sessionUid || !device.sessionSid) await refreshAndroidSession(device);
+    return device;
+  }
+
+  // ---------- 凭证与个人资料 ----------
+
+  function credentialExpiryMs(credential, nowMs) {
+    if (!credential || typeof credential !== 'object') return nowMs + 24 * 3600 * 1000;
+    var created = intOrNull(credential.musickeyCreateTime);
+    var expiresIn = intOrNull(credential.keyExpiresIn);
+    if (created != null && expiresIn != null && created > 0 && expiresIn > 0) {
+      if (created > 100000000000) created = Math.floor(created / 1000);
+      var at = (created + expiresIn) * 1000;
+      if (at > 0) return at;
+    }
+    return nowMs + 24 * 3600 * 1000;
+  }
+
+  function extractExactMusicId(text) {
+    if (!text) return '';
+    var m = /"str_musicid"\s*:\s*"(\d{1,32})"/.exec(text);
+    if (m) return m[1];
+    m = /"musicid"\s*:\s*"?(\d{1,32})"?/.exec(text);
+    return m ? m[1] : '';
+  }
+
+  function normalizeCredential(data, defaultLoginType, rawText) {
+    if (!data || typeof data !== 'object') throw new Error('QQ 音乐登录凭证格式异常');
+    var cred = extend({}, data);
+    var exact = extractExactMusicId(rawText || '');
+    if (exact) {
+      if (!asText(cred.str_musicid) || asText(cred.str_musicid) === '0') cred.str_musicid = exact;
+      // JSON 解析会丢 19 位 id 的精度，真实值在 str_musicid 里。
+      if (asText(cred.musicid) !== exact && /^\d{17,}$/.test(exact)) cred.musicid = exact;
+    }
+    if (!asText(cred.musickey)) throw new Error('QQ 音乐登录凭证缺少 musickey');
+    var uid = userIdOf(cred);
+    if (!uid) throw new Error('QQ 音乐登录凭证缺少账号 id');
+    var lt = intOrNull(cred.loginType);
+    cred.loginType = lt && lt > 0 ? lt : defaultLoginType;
+    return cred;
+  }
+
+  function buildSession(credential, device, profile, vip) {
+    var session = {
+      userid: userIdOf(credential),
+      nickname: firstText([
+        profile && profile.nickname, profile && profile.nick,
+        credential.nickname, credential.nick
+      ]) || 'QQ 音乐用户',
+      avatar: firstText([
+        profile && profile.avatarUrl, profile && profile.avatar, profile && profile.logo,
+        credential.avatarUrl, credential.logo
+      ]),
+      vipType: '',
+      membershipLabel: '',
+      isMember: null,
+      expireAtMs: credentialExpiryMs(credential, Date.now()),
+      credential: credential,
+      device: device,
+      encryptUin: asText(credential.encryptUin),
+      updatedAt: Date.now()
+    };
+    applyVipFlags(session, vip);
+    return session;
+  }
+
+  function applyVipFlags(session, flags) {
+    if (!flags || typeof flags !== 'object') return;
+    var huge = intOrNull(flags.HugeVip);
+    var vip = intOrNull(flags.iVipFlag);
+    var level = 'unknown';
+    if (huge === 1) level = 'super';
+    else if (huge === 0) level = vip === 1 ? 'green' : (vip === 0 ? 'free' : 'unknown');
+    session.vipType = level;
+    if (level === 'super') {
+      session.isMember = true;
+      session.membershipLabel = '超级会员';
+    } else if (level === 'green') {
+      session.isMember = true;
+      session.membershipLabel = '绿钻会员';
+    } else if (level === 'free') {
+      session.isMember = false;
+      session.membershipLabel = '普通用户';
+    } else {
+      session.isMember = null;
+      session.membershipLabel = '';
+    }
+  }
+
+  async function fetchLoginProfile(credential) {
+    var data = await callMusicu('music.UserInfo.userInfoServer', 'GetLoginUserInfo', {}, credential);
+    var info = data && data.info && typeof data.info === 'object' ? data.info : {};
+    return {
+      nickname: firstText([info.nick, info.nickname, info.name, data && data.nickname, data && data.nick]),
+      avatarUrl: firstText([info.logo, info.avatarUrl, info.avatar, info.headUrl, data && data.avatarUrl, data && data.avatar]),
+      raw: data
+    };
+  }
+
+  async function fetchVipFlags(credential) {
+    var uid = userIdOf(credential);
+    var data = await callMusicu('userInfo.VipQueryServer', 'SRFVipQuery_V2', { uin_list: [uid] }, credential);
+    var infoMap = data && data.infoMap && typeof data.infoMap === 'object' ? data.infoMap : null;
+    if (!infoMap) return null;
+    var info = infoMap[uid];
+    if (!info) {
+      var keys = Object.keys(infoMap);
+      for (var i = 0; i < keys.length; i++) {
+        if (String(keys[i]) === String(uid)) { info = infoMap[keys[i]]; break; }
+      }
+    }
+    if (!info && keys && keys.length) info = infoMap[keys[0]];
+    if (!info || typeof info !== 'object') return null;
+    var flags = {};
+    for (var k in info) {
+      if (Object.prototype.hasOwnProperty.call(info, k) && FAVORITE_JSON[k] && info[k] != null) flags[k] = info[k];
+    }
+    return flags;
+  }
+
+  async function hydrateSession(session) {
+    var profile = await fetchLoginProfile(session.credential);
+    session.nickname = firstText([profile.nickname, session.nickname]) || 'QQ 音乐用户';
+    session.avatar = firstText([profile.avatarUrl, session.avatar]);
+    try {
+      var flags = await fetchVipFlags(session.credential);
+      if (flags) applyVipFlags(session, flags);
+    } catch (e) {
+      // 会员状态拿不到不阻塞登录，保留未知状态而不是误报免费。
+    }
+    session.expireAtMs = credentialExpiryMs(session.credential, Date.now());
+    session.updatedAt = Date.now();
+  }
+
+  async function finalizeLogin(credential) {
+    var device = await prepareDeviceSoft();
+    var session = buildSession(credential, device, null, null);
+    try {
+      await hydrateSession(session);
+    } catch (e) {
+      if (isCredentialRejected(e) && (asText(credential.refresh_key) || asText(credential.refresh_token))) {
+        var refreshed = await refreshCredentialRaw(session);
+        session.credential = refreshed;
+        await hydrateSession(session);
+      } else {
+        throw e;
+      }
+    }
+    await saveSessionState(session);
+    return session;
+  }
+
+  async function refreshCredentialRaw(session) {
+    var old = session.credential;
+    var uid = userIdOf(old);
+    var param = {
+      openid: asText(old.openid),
+      refresh_token: asText(old.refresh_token),
+      str_musicid: asText(old.str_musicid) || uid,
+      musickey: asText(old.musickey),
+      unionid: asText(old.unionid),
+      refresh_key: asText(old.refresh_key),
+      loginMode: 2
+    };
+    var raw = await callMusicuRaw('music.login.LoginServer', 'Login', param, old, {
+      tmeLoginType: intOrNull(old.loginType) || 1
+    });
+    var fresh = normalizeCredential(raw.data, intOrNull(old.loginType) || 1, raw.text);
+    return extend({}, old, fresh);
+  }
+
+  function sessionOut(session) {
+    var out = { userId: String(session.userid || '') };
+    if (session.nickname) out.nickname = session.nickname;
+    if (session.avatar) out.avatarUrl = httpsImage(session.avatar) || session.avatar;
+    if (session.vipType) out.vipType = session.vipType;
+    if (session.membershipLabel) out.membershipLabel = session.membershipLabel;
+    if (typeof session.isMember === 'boolean') out.isMember = session.isMember;
+    if (typeof session.expireAtMs === 'number' && session.expireAtMs > 0) out.expireAtMs = session.expireAtMs;
+    out.credentials = {
+      credential: session.credential,
+      device: session.device,
+      userid: String(session.userid || ''),
+      nickname: session.nickname || '',
+      avatar: session.avatar || '',
+      vipType: session.vipType || '',
+      membershipLabel: session.membershipLabel || '',
+      isMember: typeof session.isMember === 'boolean' ? session.isMember : null,
+      expireAtMs: session.expireAtMs || 0
+    };
+    return out;
+  }
+
+  function sessionFromCredentials(credentials) {
+    var c = credentials && typeof credentials === 'object' ? credentials : {};
+    if (!c.credential && c.session && typeof c.session === 'object') c = extend({}, c.session, c);
+    var credential = c.credential && typeof c.credential === 'object' ? c.credential : (c.musickey ? c : null);
+    if (!credential || !asText(credential.musickey)) return null;
+    var uid = userIdOf(credential) || asText(c.userid || c.userId);
+    if (!uid) return null;
+    var device = c.device && typeof c.device === 'object' && c.device.androidId ? c.device : null;
+    if (!device) {
+      var stored = loadStoredDevice();
+      device = stored || null;
+    }
+    return {
+      userid: uid,
+      nickname: asText(c.nickname),
+      avatar: asText(c.avatar || c.avatarUrl),
+      vipType: asText(c.vipType),
+      membershipLabel: asText(c.membershipLabel),
+      isMember: typeof c.isMember === 'boolean' ? c.isMember : null,
+      expireAtMs: intOrNull(c.expireAtMs) || credentialExpiryMs(credential, Date.now()),
+      credential: credential,
+      device: device,
+      encryptUin: asText(credential.encryptUin),
+      updatedAt: Date.now()
+    };
+  }
+
+  // ---------- 登录方式与扫码 ----------
+
+  function getLoginMethods() {
+    return [
+      { id: 'wechat', label: '微信扫码', kind: 'qr' },
+      { id: 'qq', label: '手机 QQ 扫码', kind: 'qr' }
+    ];
+  }
+
+  async function createWechatQr() {
+    var url = buildUrl(WECHAT_CONNECT, {
+      appid: WECHAT_APP_ID, redirect_uri: WECHAT_REDIRECT_URI, response_type: 'code',
+      scope: 'snsapi_login', state: 'STATE', href: WECHAT_STYLE_HREF
+    });
+    var res = await host.net.fetch(url, {
+      headers: { 'User-Agent': UA_BROWSER, 'Referer': REFERER },
+      timeout: 12000, cookies: false
+    });
+    if (!res.ok) throw new Error('微信扫码二维码获取失败（HTTP ' + res.status + '）');
+    var html = await res.text();
+    var m = /uuid=([^"'&<>\s]+)/.exec(html);
+    if (!m || !m[1]) throw new Error('微信扫码二维码解析失败');
+    var uuid = m[1];
+    var imageRes = await host.net.fetch(WECHAT_IMAGE + encodeURIComponent(uuid), {
+      headers: { 'User-Agent': UA_BROWSER, 'Referer': WECHAT_CONNECT },
+      timeout: 12000, cookies: false
+    });
+    if (!imageRes.ok) throw new Error('微信二维码图片获取失败（HTTP ' + imageRes.status + '）');
+    var bytes = await imageRes.bytes();
+    var mime = imageMagic(bytes);
+    if (!mime) throw new Error('微信二维码图片格式异常');
+    var b64 = await host.codec.base64.encode(bytes);
+    return {
+      qrId: uuid,
+      imageDataUrl: 'data:' + mime + ';base64,' + b64,
+      message: '请用微信扫一扫登录',
+      expiresInMs: 180000,
+      pollIntervalMs: 800
+    };
+  }
+
+  async function createQqQr() {
+    var url = buildUrl(PTLOGIN_HOST + '/ssl/ptqrshow', {
+      appid: PTLOGIN_APP_ID, e: '2', l: 'M', s: '3', d: '72', v: '4',
+      t: String(Math.random()), daid: '383', pt_3rd_aid: CONNECT_CLIENT_ID, u1: QQ_LOGIN_JUMP
+    });
+    var res = await host.net.fetch(url, {
+      headers: { 'User-Agent': UA_BROWSER }, timeout: 12000, cookies: false
+    });
+    if (!res.ok) throw new Error('手机 QQ 扫码二维码获取失败（HTTP ' + res.status + '）');
+    var bytes = await res.bytes();
+    if (imageMagic(bytes) !== 'image/png') throw new Error('手机 QQ 扫码二维码格式异常');
+    var qrsig = responseCookie(res, 'qrsig');
+    if (!qrsig) throw new Error('手机 QQ 扫码票据缺失');
+    var b64 = await host.codec.base64.encode(bytes);
+    return {
+      qrId: qrsig,
+      imageDataUrl: 'data:image/png;base64,' + b64,
+      message: '请用手机 QQ 扫码登录',
+      expiresInMs: 120000,
+      pollIntervalMs: 1500
+    };
+  }
+
+  async function createQrLogin(methodId) {
+    var method = asText(methodId) || 'wechat';
+    var ticket = method === 'qq' ? await createQqQr() : await createWechatQr();
+    ticket.methodId = method === 'qq' ? 'qq' : 'wechat';
+    qrMethodMap[ticket.qrId] = ticket.methodId;
+    return ticket;
+  }
+
+  async function cancelLogin(qrId) {
+    var id = asText(qrId);
+    if (id) delete qrMethodMap[id];
+    else qrMethodMap = {};
+  }
+
+  async function pollWechatQr(qrId) {
+    var url = buildUrl(WECHAT_POLL, { uuid: qrId, _: String(Date.now()) });
+    var res;
+    try {
+      res = await host.net.fetch(url, {
+        headers: { 'User-Agent': UA_BROWSER, 'Referer': 'https://open.weixin.qq.com/' },
+        timeout: 8000, cookies: false
+      });
+    } catch (e) {
+      var msg = e && e.message ? String(e.message) : '';
+      if (msg.indexOf('超时') >= 0 || /timeout/i.test(msg)) return { status: 'pending', message: '等待扫码…' };
+      throw e;
+    }
+    if (!res.ok) {
+      if (res.status === 408) return { status: 'pending' };
+      throw new Error('微信扫码状态查询失败（HTTP ' + res.status + '）');
+    }
+    var text = await res.text();
+    var m = /window\.wx_errcode=(\d+);window\.wx_code='([^']*)'/.exec(text);
+    if (!m) return { status: 'pending' };
+    var code = parseInt(m[1], 10);
+    var authCode = m[2] || '';
+    if (code === 408) return { status: 'pending', message: '等待扫码…' };
+    if (code === 404) return { status: 'scanned', message: '已扫码，请在手机上确认登录' };
+    if (code === 402) return { status: 'expired', message: '二维码已过期' };
+    if (code === 403) return { status: 'cancelled', message: '已取消微信扫码登录' };
+    if (code === 405) {
+      if (!authCode) return { status: 'pending' };
+      await prepareDeviceSoft();
+      var raw;
+      try {
+        raw = await callMusicuRaw('music.login.LoginServer', 'Login', {
+          code: authCode, strAppid: WECHAT_APP_ID
+        }, null, { tmeLoginType: 1 });
+      } catch (e) {
+        throw new Error('微信登录换取 QQ 音乐凭证失败：' + (e && e.message ? e.message : String(e)));
+      }
+      var credential = normalizeCredential(raw.data, 1, raw.text);
+      var session = await finalizeLogin(credential);
+      return { status: 'confirmed', session: sessionOut(session) };
+    }
+    return { status: 'pending' };
+  }
+
+  function ptuiArguments(body) {
+    var outer = /^\s*ptuiCB\((.*)\);?\s*$/.exec(String(body || ''));
+    if (!outer) return null;
+    var rest = outer[1].trim();
+    var values = [];
+    while (rest) {
+      var m = /^'((?:[^'\\\r\n]|\\(?:['\\nrt]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}))*)'\s*/.exec(rest);
+      if (!m) return null;
+      values.push(m[1]
+        .replace(/\\x([0-9a-fA-F]{2})/g, function (_, h) { return String.fromCharCode(parseInt(h, 16)); })
+        .replace(/\\u([0-9a-fA-F]{4})/g, function (_, h) { return String.fromCharCode(parseInt(h, 16)); })
+        .replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t')
+        .replace(/\\'/g, "'").replace(/\\\\/g, '\\'));
+      rest = rest.slice(m[0].length);
+      if (!rest) break;
+      if (rest.charAt(0) !== ',' || values.length >= 7) return null;
+      rest = rest.slice(1).trim();
+      if (!rest) return null;
+    }
+    if (values.length < 6 || values.length > 7 || !/^\d{1,9}$/.test(values[0])) return null;
+    return values;
+  }
+
+  function trustedHttpsUrl(raw, expectedHost, expectedPath) {
+    var p = parseUrl(raw);
+    if (!p || p.scheme !== 'https' || p.host !== expectedHost || p.path !== expectedPath) return null;
+    return raw;
+  }
+
+  async function exchangePtloginCredential(checkSigUrl) {
+    var checked = await host.net.fetch(checkSigUrl, {
+      headers: { 'User-Agent': UA_BROWSER }, timeout: 10000, cookies: false, redirect: 'manual'
+    });
+    if (checked.status !== 302) throw new Error('QQ 登录校验未通过');
+    var jumpLoc = '';
+    try { jumpLoc = checked.headers.get('location') || ''; } catch (e) {}
+    var jump = trustedHttpsUrl(jumpLoc, 'graph.qq.com', '/oauth2.0/login_jump');
+    if (!jump) throw new Error('QQ 登录跳转地址异常');
+    var cookies = setCookieMap(checked);
+    var names = ['p_uin', 'p_skey', 'pt_oauth_token'];
+    var cookieParts = [];
+    for (var i = 0; i < names.length; i++) {
+      if (!cookies[names[i]]) throw new Error('QQ 登录凭证不完整');
+      cookieParts.push(names[i] + '=' + cookies[names[i]]);
+    }
+    var cookie = cookieParts.join('; ');
+    var jumped = await host.net.fetch(jump, {
+      headers: { 'User-Agent': UA_BROWSER }, timeout: 10000, cookies: false, redirect: 'manual'
+    });
+    if (jumped.status !== 200) throw new Error('QQ 登录跳转失败');
+    var state = await randomHex(32);
+    var redirectUri = QQ_REDIRECT + '?' + buildQuery({ login_type: '1', surl: 'https://y.qq.com/' });
+    var form = buildQuery({
+      response_type: 'code', client_id: CONNECT_CLIENT_ID, redirect_uri: redirectUri,
+      scope: 'get_user_info,get_app_friends', state: state, switch: '',
+      from_ptlogin: '1', src: '1', update_auth: '1', openapi: '1010_1030',
+      g_tk: String(hash33(cookies.p_skey, 5381)), auth_time: String(Date.now()),
+      ui: await host.crypto.uuid()
+    });
+    var authorized = await host.net.fetch(QQ_AUTHORIZE, {
+      method: 'POST',
+      headers: { 'User-Agent': UA_BROWSER, 'Cookie': cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form, timeout: 10000, cookies: false, redirect: 'manual'
+    });
+    if (authorized.status !== 302) throw new Error('QQ 授权失败');
+    var backLoc = '';
+    try { backLoc = authorized.headers.get('location') || ''; } catch (e) {}
+    var back = parseUrl(backLoc);
+    if (!back || back.scheme !== 'https' || back.host !== 'y.qq.com' || back.path !== '/portal/wx_redirect.html') {
+      throw new Error('QQ 授权回跳地址异常');
+    }
+    var code = queryParam(back.query, 'code');
+    var backState = queryParam(back.query, 'state');
+    if (!code || !/^[A-Fa-f0-9]{16,64}$/.test(code)) throw new Error('QQ 授权码缺失');
+    if (backState !== state) throw new Error('QQ 授权状态不匹配');
+    var res = await host.net.fetch(MUSICU, {
+      method: 'POST',
+      headers: { 'User-Agent': UA_BROWSER, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: JSON.stringify({
+        comm: { g_tk: 5381, platform: 'yqq', ct: 24, cv: 0 },
+        req: { module: 'QQConnectLogin.LoginServer', method: 'QQLogin', param: { code: code } }
+      }),
+      timeout: 12000, cookies: false
+    });
+    if (!res.ok) throw new Error('QQ 音乐登录失败（HTTP ' + res.status + '）');
+    var text = await res.text();
+    var body = null;
+    try { body = JSON.parse(text); } catch (e) { body = null; }
+    if (!body || intOrNull(body.code) !== 0 || !body.req || intOrNull(body.req.code) !== 0 || !body.req.data) {
+      throw new Error('QQ 音乐登录被拒绝，请重试');
+    }
+    var cred = normalizeCredential(body.req.data, 2, text);
+    if (intOrNull(cred.loginType) !== 2) throw new Error('QQ 音乐登录凭证类型异常');
+    if (credentialExpiryMs(cred, Date.now()) <= Date.now()) throw new Error('QQ 音乐登录凭证已过期，请重试');
+    return cred;
+  }
+
+  async function pollQqQr(qrId) {
+    var token = String(hash33(qrId, 0));
+    var url = buildUrl(PTLOGIN_HOST + '/ssl/ptqrlogin', {
+      u1: QQ_LOGIN_JUMP, from_ui: '1', aid: PTLOGIN_APP_ID, daid: '383',
+      pt_3rd_aid: CONNECT_CLIENT_ID, ptqrtoken: token
+    });
+    var res = await host.net.fetch(url, {
+      headers: { 'User-Agent': UA_BROWSER, 'Cookie': 'qrsig=' + qrId },
+      timeout: 10000, cookies: false, redirect: 'manual'
+    });
+    if (!res.ok) throw new Error('手机 QQ 扫码状态查询失败（HTTP ' + res.status + '）');
+    var text = await res.text();
+    var args = ptuiArguments(text);
+    if (!args) throw new Error('手机 QQ 扫码返回异常');
+    var code = parseInt(args[0], 10);
+    if (code === 66) return { status: 'pending', message: '等待扫码…' };
+    if (code === 67) return { status: 'scanned', message: '已扫码，请在手机上确认登录' };
+    if (code === 65) return { status: 'expired', message: '二维码已过期' };
+    if (code !== 0) return { status: 'cancelled', message: args[4] || '已取消手机 QQ 扫码登录' };
+    var checkSigUrl = trustedHttpsUrl(args[2] || '', 'ssl.ptlogin2.graph.qq.com', '/check_sig');
+    if (!checkSigUrl) throw new Error('手机 QQ 登录校验地址异常');
+    var credential = await exchangePtloginCredential(checkSigUrl);
+    await prepareDeviceSoft();
+    var session = await finalizeLogin(credential);
+    return { status: 'confirmed', session: sessionOut(session) };
+  }
+
+  async function pollQrLogin(qrId, methodId) {
+    var id = asText(qrId);
+    if (!id) throw new Error('二维码票据为空');
+    var method = asText(methodId) || qrMethodMap[id] || 'wechat';
+    delete qrMethodMap[id];
+    if (method === 'qq') return await pollQqQr(id);
+    return await pollWechatQr(id);
+  }
+
+  async function refreshSession(credentials) {
+    var cached = await ensureSession();
+    var session = sessionFromCredentials(credentials) || cached;
+    if (!session) return null;
+    if (!session.device) session.device = await prepareDeviceSoft();
+    deviceCache = session.device;
+    if (!asText(session.credential.refresh_key) && !asText(session.credential.refresh_token)) {
+      throw new Error('当前 QQ 音乐登录不支持续期，请重新扫码登录');
+    }
+    var fresh;
+    try {
+      fresh = await refreshCredentialRaw(session);
+    } catch (e) {
+      if (isCredentialRejected(e)) return null;
+      throw new Error('QQ 音乐续期失败：' + (e && e.message ? e.message : String(e)));
+    }
+    session.credential = fresh;
+    session.userid = userIdOf(fresh) || session.userid;
+    try {
+      await hydrateSession(session);
+    } catch (e) {
+      if (isCredentialRejected(e)) return null;
+      throw new Error('QQ 音乐续期后校验失败：' + (e && e.message ? e.message : String(e)));
+    }
+    await saveSessionState(session);
+    return sessionOut(session);
+  }
+
+  async function restoreSession(credentials) {
+    var session = sessionFromCredentials(credentials);
+    if (!session) return null;
+    var cached = await readStoredSession();
+    if (cached && cached.userid === session.userid && cached.device && cached.device.qimei && session.device) {
+      if (!session.device.qimei || (cached.device.qimeiSavedAt || 0) > (session.device.qimeiSavedAt || 0)) {
+        session.device = cached.device;
+      }
+    }
+    if (!session.device) session.device = await ensureDevice();
+    deviceCache = session.device;
+    sessionCache = session;
+    if (session.expireAtMs && session.expireAtMs > Date.now()) {
+      await saveSessionState(session);
+      return sessionOut(session);
+    }
+    if (!asText(session.credential.refresh_key) && !asText(session.credential.refresh_token)) return null;
+    var fresh;
+    try {
+      fresh = await refreshCredentialRaw(session);
+    } catch (e) {
+      if (isCredentialRejected(e)) return null;
+      throw new Error('QQ 音乐恢复登录失败：' + (e && e.message ? e.message : String(e)));
+    }
+    session.credential = fresh;
+    session.userid = userIdOf(fresh) || session.userid;
+    try {
+      await hydrateSession(session);
+    } catch (e) {
+      if (isCredentialRejected(e)) return null;
+      throw new Error('QQ 音乐恢复登录校验失败：' + (e && e.message ? e.message : String(e)));
+    }
+    await saveSessionState(session);
+    return sessionOut(session);
+  }
+
+  async function logout() {
+    sessionCache = null;
+    playlistMap = null;
+    if (deviceCache && typeof deviceCache === 'object') {
+      deviceCache.sessionUid = '';
+      deviceCache.sessionSid = '';
+      deviceCache.sessionVkey = 0;
+      persistDevice(deviceCache);
+    }
+    try { await host.secrets.remove('session'); } catch (e) {}
+    try { host.storage.remove('playlists.v1'); } catch (e) {}
+    try { await host.net.cookies.clear(); } catch (e) {}
+  }
+
+  // ---------- 歌曲映射与歌单读取 ----------
+
+  function qualityOfPlaylist(raw) {
+    var file = raw && raw.file && typeof raw.file === 'object' ? raw.file : {};
+    if (asInt(file.size_flac) > 0 || asInt(raw.size_flac) > 0 || asInt(raw.sizeflac) > 0) return 'flac';
+    if (asInt(file.size_320mp3) > 0 || asInt(raw.size_320mp3) > 0 || asInt(raw.size320) > 0) return '320k';
     return '128k';
   }
+
+  function singerNamesOf(raw) {
+    var names = [];
+    if (Array.isArray(raw.singer)) {
+      for (var i = 0; i < raw.singer.length; i++) {
+        var item = raw.singer[i];
+        var name = item && typeof item === 'object' ? asText(item.name || item.title) : asText(item);
+        if (name) names.push(name);
+      }
+    } else if (raw.singer && typeof raw.singer === 'object') {
+      var single = asText(raw.singer.name);
+      if (single) names.push(single);
+    } else if (typeof raw.singer === 'string' && raw.singer.trim()) {
+      names.push(raw.singer.trim());
+    }
+    return names;
+  }
+
+  function songFromPlaylistRow(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var mid = asText(raw.mid || raw.songmid);
+    if (!mid) return null;
+    var title = firstText([raw.name, raw.title, raw.songname]);
+    if (!title) return null;
+    var id = asInt(raw.id != null ? raw.id : raw.songid);
+    var singers = singerNamesOf(raw);
+    var album = raw.album && typeof raw.album === 'object' ? raw.album : {};
+    var albumMid = firstText([album.mid, album.albummid, raw.albummid]);
+    var albumName = firstText([album.name, album.title, raw.albumname]);
+    var duration = asInt(raw.interval);
+    var cover = albumMid
+      ? 'https://y.qq.com/music/photo_new/T002R300x300M000' + albumMid + '.jpg'
+      : null;
+    var pay = raw.pay && typeof raw.pay === 'object' ? raw.pay : {};
+    var vip = asInt(pay.pay_play) === 1 || asInt(pay.payplay) === 1 || asInt(raw.pay_play) === 1;
+    var data = {
+      qqSongMid: mid,
+      qqSongName: title,
+      qqSinger: singers.join('、'),
+      qqAlbumMid: albumMid
+    };
+    if (id > 0) data.qqSongId = id;
+    var song = {
+      id: mid,
+      title: title,
+      artists: singers.length ? singers.map(function (n) { return { name: n }; }) : [{ name: '未知歌手' }],
+      quality: qualityOfPlaylist(raw),
+      vip: vip,
+      data: data
+    };
+    if (albumName) song.album = { name: albumName };
+    if (cover) song.coverUrl = cover;
+    if (duration > 0) song.durationMs = duration * 1000;
+    return song;
+  }
+
+  function songsOfPageData(data) {
+    var list = data && Array.isArray(data.songlist) ? data.songlist : [];
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var song = songFromPlaylistRow(list[i]);
+      if (song) out.push(song);
+    }
+    var totalRaw = intOrNull(data && (data.total_song_num != null ? data.total_song_num : data.total));
+    var hasMoreRaw = data && (data.hasmore === true || asInt(data.hasmore) === 1);
+    return { items: out, total: totalRaw == null ? out.length : totalRaw, hasMore: hasMoreRaw };
+  }
+
+  async function fetchOwnedPlaylists(session) {
+    var data = await callMusicu('music.musicasset.PlaylistBaseRead', 'GetPlaylistByUin', {
+      uin: userIdOf(session.credential)
+    }, session.credential);
+    return data && Array.isArray(data.v_playlist) ? data.v_playlist : [];
+  }
+
+  async function fetchFavoritePlaylists(session) {
+    var encryptedUin = asText(session.credential.encryptUin);
+    if (!encryptedUin) return [];
+    var out = [];
+    var seen = {};
+    var offset = 0;
+    for (var page = 0; page < 10 && offset < 1000; page++) {
+      var data;
+      try {
+        data = await callMusicu('music.musicasset.PlaylistFavRead', 'CgiGetPlaylistFavInfo', {
+          uin: encryptedUin, offset: offset, size: 100
+        }, session.credential);
+      } catch (e) {
+        if (page === 0 && isCredentialRejected(e)) throw e;
+        break;
+      }
+      var list = data && Array.isArray(data.v_list) ? data.v_list : [];
+      if (!list.length) break;
+      var fresh = 0;
+      for (var i = 0; i < list.length; i++) {
+        var item = list[i];
+        if (!item || typeof item !== 'object') continue;
+        var id = asText(item.tid != null ? item.tid : item.dirId);
+        if (id && seen[id]) continue;
+        if (id) seen[id] = true;
+        out.push(item);
+        fresh++;
+      }
+      offset += list.length;
+      var hasMore = data && (data.hasmore === true || asInt(data.hasmore) === 1 || (intOrNull(data.total) || 0) > offset);
+      if (!hasMore || !fresh) break;
+    }
+    return out;
+  }
+
+  function playlistFromOwnedRow(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var tid = asInt(raw.tid);
+    var dirId = asInt(raw.dirId);
+    var id = tid > 0 ? String(tid) : (dirId > 0 ? 'liked-' + dirId : '');
+    if (!id) return null;
+    var name = firstText([raw.dirName, raw.name]) || '未命名歌单';
+    var isLiked = dirId === 201 || name === '我喜欢';
+    var cover = httpsImage(raw.bigpicUrl || raw.picUrl || raw.picurl || raw.coverUrl || raw.logo);
+    var count = asInt(raw.songNum != null ? raw.songNum : raw.songnum);
+    var item = {
+      id: id,
+      name: name,
+      trackCount: count,
+      isOwn: true,
+      isLiked: isLiked,
+      data: { tid: tid, dirId: dirId, kind: isLiked ? 'liked' : 'owned' }
+    };
+    if (cover) item.coverUrl = cover;
+    return item;
+  }
+
+  function playlistFromFavoriteRow(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var tid = asInt(raw.tid);
+    var dirId = asInt(raw.dirId);
+    var id = tid > 0 ? String(tid) : (dirId > 0 ? 'fav-' + dirId : '');
+    if (!id) return null;
+    var name = firstText([raw.name, raw.dirName]) || '未命名歌单';
+    if (name === '我喜欢' || dirId === 201) return null;
+    var dirType = asInt(raw.dirType);
+    var official = dirType === 2 || dirType === 3;
+    var cover = httpsImage(raw.bigpicUrl || raw.picUrl || raw.picurl || raw.logo || raw.albumPicUrl);
+    var item = {
+      id: id,
+      name: name,
+      trackCount: asInt(raw.songnum != null ? raw.songnum : raw.songNum),
+      isOwn: false,
+      isLiked: false,
+      data: { tid: tid, dirId: dirId, dirType: dirType, kind: 'fav', official: official }
+    };
+    if (cover) item.coverUrl = cover;
+    return item;
+  }
+
+  function rememberPlaylists(items) {
+    var map = {};
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      if (!item || !item.id) continue;
+      map[item.id] = {
+        id: item.id,
+        tid: asInt(item.data && item.data.tid),
+        dirId: asInt(item.data && item.data.dirId),
+        dirType: asInt(item.data && item.data.dirType),
+        kind: asText(item.data && item.data.kind),
+        official: !!(item.data && item.data.official),
+        name: item.name,
+        isOwn: item.isOwn !== false,
+        isLiked: item.isLiked === true
+      };
+    }
+    playlistMap = map;
+    try { host.storage.set('playlists.v1', map); } catch (e) {}
+  }
+
+  function loadPlaylistMap() {
+    if (playlistMap) return playlistMap;
+    try {
+      var stored = host.storage.get('playlists.v1');
+      if (stored && typeof stored === 'object') {
+        playlistMap = stored;
+        return playlistMap;
+      }
+    } catch (e) {}
+    return {};
+  }
+
+  async function getUserPlaylists() {
+    var session = await requireSession();
+    var owned = await fetchOwnedPlaylists(session);
+    var favorites = await fetchFavoritePlaylists(session);
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < owned.length; i++) {
+      var item = playlistFromOwnedRow(owned[i]);
+      if (!item || seen[item.id]) continue;
+      seen[item.id] = true;
+      out.push(item);
+    }
+    for (var j = 0; j < favorites.length; j++) {
+      var fav = playlistFromFavoriteRow(favorites[j]);
+      if (!fav || seen[fav.id]) continue;
+      seen[fav.id] = true;
+      out.push(fav);
+    }
+    rememberPlaylists(out);
+    return out;
+  }
+
+  async function ensurePlaylistMap(session) {
+    var map = loadPlaylistMap();
+    if (map && Object.keys(map).length) return map;
+    await getUserPlaylists();
+    return loadPlaylistMap();
+  }
+
+  function findLikedPlaylist(map) {
+    var keys = Object.keys(map || {});
+    for (var i = 0; i < keys.length; i++) {
+      var entry = map[keys[i]];
+      if (entry && (entry.isLiked || entry.kind === 'liked' || entry.dirId === 201)) return entry;
+    }
+    return null;
+  }
+
+  async function resolvePlaylist(playlistId, session, refresh) {
+    var id = asText(playlistId);
+    var map = await ensurePlaylistMap(session);
+    if ((!map || !Object.keys(map).length) || refresh) {
+      await getUserPlaylists();
+      map = loadPlaylistMap();
+    }
+    if (id && id !== 'liked' && map[id]) return map[id];
+    if (!id || id === 'liked') return findLikedPlaylist(map);
+    return null;
+  }
+
+  async function fetchSongChunk(session, playlist, offset, limit) {
+    var enc = asText(session.credential.encryptUin);
+    if (!enc) throw new Error('QQ 音乐登录凭证缺少资料库参数，请重新登录');
+    if (playlist.kind === 'liked') {
+      return await callMusicu('music.srfDissInfo.DissInfo', 'CgiGetDiss', {
+        disstid: 0, dirid: 201, tag: true, song_begin: offset, song_num: limit,
+        userinfo: true, orderlist: true, enc_host_uin: enc
+      }, session.credential);
+    }
+    if (playlist.official || playlist.kind === 'fav' && playlist.dirType && playlist.dirType !== 0) {
+      try {
+        return await callMusicu('music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', {
+          disstid: playlist.tid, userinfo: 1, tag: 1, orderlist: 1,
+          song_begin: offset, song_num: limit, onlysonglist: 0, enc_host_uin: ''
+        }, session.credential);
+      } catch (e) {
+        if (isCredentialRejected(e)) throw e;
+      }
+    }
+    return await callMusicu('music.srfDissInfo.DissInfo', 'CgiGetDiss', {
+      disstid: playlist.tid, dirid: 0, tag: true,
+      song_begin: offset, song_num: limit, userinfo: true, orderlist: true,
+      enc_host_uin: enc
+    }, session.credential);
+  }
+
+  async function getPlaylistTracks(playlistId, page, pageSize) {
+    var session = await requireSession();
+    var p = clampInt(page, 1, 100000, 1);
+    var size = clampInt(pageSize, 1, 300, 300);
+    var id = asText(playlistId);
+    var entry = await resolvePlaylist(id, session, false);
+    if (!entry && id && id !== 'liked') {
+      await getUserPlaylists();
+      entry = (loadPlaylistMap())[id] || null;
+    }
+    if (!entry && id && /^\d+$/.test(id)) {
+      entry = { id: id, tid: asInt(id), dirId: 0, dirType: 0, kind: 'owned', official: false, isOwn: true };
+    }
+    if (!entry) entry = findLikedPlaylist(loadPlaylistMap());
+    if (!entry) return pageOf([], 0, false);
+    var start = (p - 1) * size;
+    var items = [];
+    var total = 0;
+    var hasMoreRaw = false;
+    var fetched = 0;
+    while (fetched < size) {
+      var limit = Math.min(100, size - fetched);
+      var data;
+      try {
+        data = await fetchSongChunk(session, entry, start + fetched, limit);
+      } catch (e) {
+        if (isCredentialRejected(e)) throw authRequired();
+        if (fetched === 0) throw e;
+        break;
+      }
+      var pageData = songsOfPageData(data);
+      if (fetched === 0) total = pageData.total;
+      for (var i = 0; i < pageData.items.length; i++) items.push(pageData.items[i]);
+      hasMoreRaw = pageData.hasMore;
+      fetched += limit;
+      if (pageData.items.length < limit) break;
+      if (total > 0 && start + items.length >= total) break;
+    }
+    var hasMore;
+    if (total > 0) hasMore = start + items.length < total;
+    else hasMore = hasMoreRaw || items.length >= size;
+    return pageOf(items, total > 0 ? total : items.length, hasMore);
+  }
+
+  async function getLikedSongs(page, pageSize) {
+    var session = await requireSession();
+    var map = await ensurePlaylistMap(session);
+    var liked = findLikedPlaylist(map);
+    if (!liked) {
+      await getUserPlaylists();
+      liked = findLikedPlaylist(loadPlaylistMap());
+    }
+    if (liked) return await getPlaylistTracks(liked.id, page, pageSize);
+    // 即使列表里暂时没带出「我喜欢」，也可以直接按内建目录读。
+    var p = clampInt(page, 1, 100000, 1);
+    var size = clampInt(pageSize, 1, 300, 300);
+    var start = (p - 1) * size;
+    var limit = Math.min(100, size);
+    var data = await fetchSongChunk(session, { kind: 'liked', tid: 0, dirId: 201 }, start, limit);
+    var pageData = songsOfPageData(data);
+    return pageOf(pageData.items, pageData.total, pageData.hasMore);
+  }
+
+  // ---------- 云端写入 ----------
+
+  function normalizeText(v) {
+    return asText(v).toLowerCase().replace(/[\s\-_、,，.。!！?？'"“”‘’()（）\[\]【】《》<>]/g, '');
+  }
+
+  async function searchRaw(keyword, page, pageSize) {
+    var res = await host.net.fetch(SEARCH, {
+      query: {
+        w: String(keyword || ''), format: 'json', p: String(page), n: String(pageSize),
+        cr: '1', t: '0', aggr: '1', lossless: '0', flag_qc: '0'
+      },
+      headers: { 'User-Agent': UA, 'Referer': REFERER },
+      timeout: 15000, cookies: false
+    });
+    if (!res.ok) throw new Error('QQ 音乐搜索失败（HTTP ' + res.status + '）');
+    var body = await res.json();
+    if (!body || typeof body !== 'object') throw new Error('QQ 音乐搜索返回格式异常');
+    var songData = body.data && typeof body.data === 'object' ? body.data.song : null;
+    if (asInt(body.code) !== 0 || !songData) throw new Error('QQ 音乐搜索没返回数据');
+    return Array.isArray(songData.list) ? songData.list : [];
+  }
+
+  async function qqSongDetail(mid, session) {
+    var data = await callMusicu('music.pf_song_detail_svr', 'get_song_detail_yqq', {
+      song_type: 0, song_mid: mid
+    }, session.credential);
+    var track = data && data.track_info && typeof data.track_info === 'object' ? data.track_info : null;
+    if (!track) return null;
+    return track;
+  }
+
+  async function ensureQqSong(song, session) {
+    if (!song || typeof song !== 'object') throw new Error('歌曲信息不完整');
+    var d = song.data && typeof song.data === 'object' ? song.data : {};
+    var mid = asText(d.qqSongMid);
+    var id = asInt(d.qqSongId);
+    var sourceText = asText(song.source);
+    if (!mid && (!sourceText || sourceText === SOURCE_ID || song.id)) {
+      if (sourceText === SOURCE_ID || !sourceText) mid = asText(song.id);
+    }
+    var normalizedTitle = asText(song.title || d.qqSongName);
+    var artist = '';
+    if (Array.isArray(song.artists)) {
+      var names = [];
+      for (var i = 0; i < song.artists.length; i++) {
+        var n = song.artists[i] && typeof song.artists[i] === 'object' ? asText(song.artists[i].name) : asText(song.artists[i]);
+        if (n) names.push(n);
+      }
+      artist = names.join(' ');
+    }
+    if (!artist) artist = asText(d.qqSinger);
+    if (mid && (!id || mid !== asText(song.id) || sourceText === SOURCE_ID)) {
+      try {
+        var track = await qqSongDetail(mid, session);
+        if (track && asText(track.mid) && asInt(track.id) > 0) {
+          var fromTrack = songFromPlaylistRow(track);
+          if (fromTrack) {
+            return { id: asInt(track.id), mid: asText(track.mid), song: fromTrack };
+          }
+        }
+      } catch (e) {
+        if (isCredentialRejected(e)) throw authRequired();
+      }
+    }
+    if (id > 0 && mid) {
+      var known = songFromPlaylistRow({
+        id: id, mid: mid, name: normalizedTitle || '未知歌曲',
+        singer: artist ? [{ name: artist }] : [],
+        album: { name: asText(song.album && song.album.name) || '', mid: asText(d.qqAlbumMid) },
+        interval: song.durationMs ? Math.round(song.durationMs / 1000) : 0
+      });
+      return { id: id, mid: mid, song: known };
+    }
+    // 跨源歌曲或信息不全时，用「歌名 + 歌手」在 QQ 音乐里匹配。
+    var keyword = (normalizedTitle + (artist ? ' ' + artist : '')).trim();
+    if (!keyword) throw new Error('找不到这首歌在 QQ 音乐里的对应曲目');
+    var list = await searchRaw(keyword, 1, 10);
+    var best = null;
+    var bestScore = -1;
+    var wantedTitle = normalizeText(normalizedTitle);
+    var wantedArtist = normalizeText(artist);
+    for (var j = 0; j < list.length; j++) {
+      var raw = list[j];
+      if (!raw || typeof raw !== 'object') continue;
+      var rawMid = asText(raw.songmid);
+      var rawId = asInt(raw.songid);
+      if (!rawMid || rawId <= 0) continue;
+      var rawTitle = normalizeText(raw.songname);
+      var rawSingers = singerNamesOf(raw);
+      var rawArtist = normalizeText(rawSingers.join(' '));
+      var score = 0;
+      if (wantedTitle && rawTitle === wantedTitle) score += 100;
+      else if (wantedTitle && (rawTitle.indexOf(wantedTitle) >= 0 || wantedTitle.indexOf(rawTitle) >= 0)) score += 40;
+      if (wantedArtist && rawArtist && (rawArtist.indexOf(wantedArtist) >= 0 || wantedArtist.indexOf(rawArtist) >= 0)) score += 30;
+      if (score > bestScore) { bestScore = score; best = raw; }
+    }
+    if (!best || bestScore <= 0) throw new Error('QQ 音乐里没有找到匹配的歌曲');
+    var picked = toSong(best);
+    if (!picked) throw new Error('QQ 音乐里没有找到匹配的歌曲');
+    var pickedId = asInt(picked.data && picked.data.qqSongId);
+    var pickedMid = asText(picked.id);
+    if (pickedId <= 0 || !pickedMid) throw new Error('QQ 音乐歌曲信息不完整');
+    return { id: pickedId, mid: pickedMid, song: picked };
+  }
+
+  async function readIsLiked(mid, session) {
+    var data = await callMusicu('music.musicasset.SongFavRead', 'IsSongFanByMid', {
+      v_songMid: [mid]
+    }, session.credential);
+    var fan = data && data.m_fan && typeof data.m_fan === 'object' ? data.m_fan : null;
+    if (!fan || typeof fan[mid] !== 'boolean') {
+      throw new Error('QQ 音乐暂时无法确认喜欢状态，请稍后再试');
+    }
+    return fan[mid];
+  }
+
+  function checkPlaylistWriteResult(data, what) {
+    var result = data && typeof data === 'object' && data.retCode === 0 && data.result && typeof data.result === 'object'
+      ? data.result : null;
+    if (!result) throw new Error((what || '歌单操作') + '失败，QQ 音乐没有确认');
+    return result;
+  }
+
+  async function likeSong(song, liked) {
+    var session = await requireSession();
+    var want = liked === true;
+    var matched = await ensureQqSong(song, session);
+    var before = await readIsLiked(matched.mid, session);
+    if (before === want) return { changed: false, song: matched.song };
+    var data = await callMusicu('music.musicasset.PlaylistDetailWrite',
+      want ? 'AddSonglist' : 'DelSonglist', {
+        dirId: 201, v_songInfo: [{ songId: matched.id, songType: 0 }]
+      }, session.credential);
+    var result = checkPlaylistWriteResult(data, want ? '收藏' : '取消收藏');
+    var ok = (asInt(result.dirId) === 201 && asInt(result.tid) > 0) ||
+      (asInt(result.dirId) === 0 && asInt(result.tid) === 0);
+    if (!ok) throw new Error('QQ 音乐没有确认写入成功，请稍后重试');
+    var after = await readIsLiked(matched.mid, session);
+    if (after !== want) throw new Error('QQ 音乐没有确认写入成功，请稍后重试');
+    return { changed: true, song: matched.song };
+  }
+
+  async function addSongToPlaylist(playlistId, song) {
+    var session = await requireSession();
+    var entry = await resolvePlaylist(playlistId, session, false);
+    if (!entry) {
+      await getUserPlaylists();
+      entry = (loadPlaylistMap())[asText(playlistId)] || null;
+    }
+    if (!entry || !entry.isOwn || entry.isLiked || entry.dirId >= 200 || entry.dirType !== 0) {
+      throw new Error('只能往自己创建的歌单里加歌');
+    }
+    var matched = await ensureQqSong(song, session);
+    var data = await callMusicu('music.musicasset.PlaylistDetailWrite', 'AddSonglist', {
+      dirId: entry.dirId, v_songInfo: [{ songId: matched.id, songType: 0 }]
+    }, session.credential);
+    var result = checkPlaylistWriteResult(data, '添加歌曲');
+    var changed = asInt(result.dirId) === entry.dirId && asInt(result.tid) === entry.tid;
+    if (!changed && !(asInt(result.dirId) === 0 && asInt(result.tid) === 0)) {
+      throw new Error('歌单里可能已经有这首歌，刷新后再试');
+    }
+    return { changed: changed, song: matched.song };
+  }
+
+  async function removeSongFromPlaylist(playlistId, song) {
+    var session = await requireSession();
+    var entry = await resolvePlaylist(playlistId, session, false);
+    if (!entry) {
+      await getUserPlaylists();
+      entry = (loadPlaylistMap())[asText(playlistId)] || null;
+    }
+    if (!entry || !entry.isOwn || entry.isLiked || entry.dirId >= 200 || entry.dirType !== 0) {
+      throw new Error('只能修改自己创建的歌单');
+    }
+    var matched = await ensureQqSong(song, session);
+    var data = await callMusicu('music.musicasset.PlaylistDetailWrite', 'DelSonglist', {
+      dirId: entry.dirId, v_songInfo: [{ songId: matched.id, songType: 0 }]
+    }, session.credential);
+    var result = checkPlaylistWriteResult(data, '移除歌曲');
+    var changed = asInt(result.dirId) === entry.dirId && asInt(result.tid) === entry.tid;
+    if (!changed) throw new Error('歌单里没有找到这首歌，刷新后再试');
+    return null;
+  }
+
+  async function createPlaylist(name) {
+    var session = await requireSession();
+    var clean = asText(name);
+    if (!clean) throw new Error('歌单名不能为空');
+    if (clean.length > 20) throw new Error('歌单名最多 20 个字');
+    if (/[\u0000-\u001f\u007f]/.test(clean)) throw new Error('歌单名包含不支持的字符');
+    var data = await callMusicu('music.musicasset.PlaylistBaseWrite', 'AddPlaylist', {
+      dirName: clean
+    }, session.credential);
+    var result = checkPlaylistWriteResult(data, '新建歌单');
+    var tid = asInt(result.tid);
+    var dirId = asInt(result.dirId);
+    if (tid <= 0 || dirId <= 0 || dirId >= 200) throw new Error('QQ 音乐没有返回有效的歌单');
+    await getUserPlaylists();
+    var entry = (loadPlaylistMap())[String(tid)] || null;
+    if (!entry) throw new Error('歌单已创建，但暂时没有同步到列表，请刷新后再看');
+    return {
+      id: entry.id,
+      name: entry.name || clean,
+      trackCount: 0,
+      isOwn: true,
+      isLiked: false,
+      data: { tid: tid, dirId: dirId, dirType: 0, kind: 'owned' }
+    };
+  }
+
+  async function deletePlaylist(playlistId) {
+    var session = await requireSession();
+    var entry = await resolvePlaylist(playlistId, session, false);
+    if (!entry) {
+      await getUserPlaylists();
+      entry = (loadPlaylistMap())[asText(playlistId)] || null;
+    }
+    if (!entry || !entry.isOwn || entry.isLiked || entry.dirId >= 200 || entry.dirType !== 0) {
+      throw new Error('只能删除自己创建的歌单');
+    }
+    if (entry.dirId === 201) throw new Error('「我喜欢」不能删除');
+    var data = await callMusicu('music.musicasset.PlaylistBaseWrite', 'DelPlaylist', {
+      dirId: entry.dirId
+    }, session.credential);
+    var result = checkPlaylistWriteResult(data, '删除歌单');
+    if (asInt(result.dirId) !== entry.dirId || asInt(result.tid) !== entry.tid) {
+      throw new Error('QQ 音乐没有确认删除成功，请稍后重试');
+    }
+    await getUserPlaylists();
+    var still = (loadPlaylistMap())[entry.id];
+    if (still) throw new Error('歌单似乎还在，刷新后再试');
+    return null;
+  }
+
+  // ---------- 搜索 / 取流 / 歌词 ----------
 
   function toSong(raw) {
     if (!raw || typeof raw !== 'object') return null;
@@ -51,19 +1718,32 @@ module.exports.activate = function (host) {
     var cover = albumMid
       ? 'https://y.qq.com/music/photo_new/T002R300x300M000' + albumMid + '.jpg'
       : (firstSingerMid ? 'https://y.qq.com/music/photo_new/T001R300x300M000' + firstSingerMid + '.jpg' : null);
+    var data = {
+      qqSongMid: mid,
+      qqSongName: title,
+      qqSinger: singers.join('、'),
+      qqAlbumMid: albumMid
+    };
+    if (asInt(raw.songid) > 0) data.qqSongId = asInt(raw.songid);
     var song = {
       id: mid,
       title: title,
       artists: singers.length ? singers.map(function (n) { return { name: n }; }) : [{ name: '未知歌手' }],
       quality: qualityOf(raw),
       vip: vip,
-      data: {}
+      data: data
     };
     var album = nonEmpty(raw.albumname);
     if (album) song.album = { name: album };
     if (cover) song.coverUrl = cover;
     if (duration > 0) song.durationMs = duration * 1000;
     return song;
+  }
+
+  function qualityOf(raw) {
+    if (asInt(raw.sizeflac) > 0) return 'flac';
+    if (asInt(raw.size320) > 0) return '320k';
+    return '128k';
   }
 
   async function searchSongs(keyword, page, pageSize) {
@@ -73,7 +1753,7 @@ module.exports.activate = function (host) {
         cr: '1', t: '0', aggr: '1', lossless: '0', flag_qc: '0'
       },
       headers: { 'User-Agent': UA, 'Referer': REFERER },
-      timeout: 15000
+      timeout: 15000, cookies: false
     });
     if (!res.ok) throw host.sources.error('network', 'QQ 音乐搜索失败（HTTP ' + res.status + '）');
     var body = await res.json();
@@ -95,28 +1775,50 @@ module.exports.activate = function (host) {
   }
 
   async function fetchVkey(ref, filename, bitrate, format) {
+    var session = sessionCache;
+    var authenticated = !!(session && session.credential && asText(session.credential.musickey));
+    if (authenticated) {
+      try {
+        var authOut = await fetchVkeyRequest(ref, filename, bitrate, format, session);
+        if (authOut) return authOut;
+      } catch (e) {
+        if (e && e.fatal) throw e;
+      }
+    }
+    return await fetchVkeyRequest(ref, filename, bitrate, format, null);
+  }
+
+  async function fetchVkeyRequest(ref, filename, bitrate, format, session) {
     var param = {
       guid: GUID,
       songmid: [ref],
       songtype: [0],
-      uin: '0',
+      uin: session ? userIdOf(session.credential) : '0',
       loginflag: 1,
       platform: '20'
     };
     if (filename) param.filename = [filename];
+    var comm = { uin: session ? userIdOf(session.credential) : 0, format: 'json', ct: 24, cv: 0 };
+    var headers = { 'User-Agent': UA, 'Referer': REFERER };
+    if (session) {
+      comm.authst = session.credential.musickey;
+      comm.qq = userIdOf(session.credential);
+      comm.tmeLoginType = intOrNull(session.credential.loginType) || 1;
+      headers.Cookie = credentialCookieHeader(session.credential);
+    }
     var body = {
       req_0: {
         module: 'vkey.GetVkeyServer',
         method: 'CgiGetVkey',
         param: param
       },
-      comm: { uin: 0, format: 'json', ct: 24, cv: 0 }
+      comm: comm
     };
     var res = await host.net.fetch(VKEY, {
       method: 'POST',
-      headers: { 'User-Agent': UA, 'Referer': REFERER },
+      headers: headers,
       json: body,
-      timeout: 10000
+      timeout: 10000, cookies: false
     });
     if (!res.ok) throw new Error('QQ 音乐取流失败（HTTP ' + res.status + '）');
     var raw = await res.json();
@@ -150,6 +1852,7 @@ module.exports.activate = function (host) {
   async function getAudioSource(song, preference) {
     var ref = String((song && song.id) || '').trim();
     if (!ref) throw host.sources.error('invalid', '缺少歌曲 id');
+    await ensureSession();
     var plans = {
       lossless: [
         { prefix: 'F000', ext: 'flac', label: '无损', bitrate: 999000 },
@@ -192,7 +1895,7 @@ module.exports.activate = function (host) {
         notice: '0', platform: 'yqq.json', needNewCode: '0'
       },
       headers: { 'User-Agent': UA, 'Referer': REFERER },
-      timeout: 15000
+      timeout: 15000, cookies: false
     });
     if (!res.ok) throw host.sources.error('network', 'QQ 音乐歌词失败（HTTP ' + res.status + '）');
     var body = await res.json();
@@ -220,7 +1923,28 @@ module.exports.activate = function (host) {
         timeoutMs: 45000,
         getAudioSource: getAudioSource
       },
-      'lyrics@1': { getLyrics: getLyrics }
+      'lyrics@1': { getLyrics: getLyrics },
+      'auth@1': {
+        getLoginMethods: getLoginMethods,
+        createQrLogin: createQrLogin,
+        pollQrLogin: pollQrLogin,
+        cancelLogin: cancelLogin,
+        refreshSession: refreshSession,
+        restoreSession: restoreSession,
+        logout: logout
+      },
+      'library@1': {
+        getUserPlaylists: getUserPlaylists,
+        getPlaylistTracks: getPlaylistTracks,
+        getLikedSongs: getLikedSongs
+      },
+      'mutations@1': {
+        likeSong: likeSong,
+        addSongToPlaylist: addSongToPlaylist,
+        removeSongFromPlaylist: removeSongFromPlaylist,
+        createPlaylist: createPlaylist,
+        deletePlaylist: deletePlaylist
+      }
     }
   });
 };
