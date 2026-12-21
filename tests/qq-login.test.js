@@ -151,7 +151,11 @@ function makeHarness(options = {}) {
         code: 0,
         data: { infoMap: { '10001': { HugeVip: 0, iVipFlag: 1 } } }
       }
-    }
+    },
+    daily: { code: 0, songlist: [] },
+    radarPages: [],
+    guessBatches: [],
+    recommendErrorCode: null,
   };
 
   const host = {
@@ -177,6 +181,24 @@ function makeHarness(options = {}) {
         }
         if (req.module === 'userInfo.VipQueryServer') {
           return response(200, { code: 0, req_0: replies.vip.item });
+        }
+        if (replies.recommendErrorCode != null) {
+          return response(200, { code: 0, req_0: { code: replies.recommendErrorCode, data: null } });
+        }
+        if (req.module === 'music.srfDissInfo.aiDissInfo' && req.method === 'uniform_get_Dissinfo') {
+          return response(200, { code: 0, req_0: { code: 0, data: replies.daily } });
+        }
+        if (req.module === 'music.recommend.TrackRelationServer' && req.method === 'GetRadarSong') {
+          const payload = replies.radarPages.length
+            ? replies.radarPages.shift()
+            : { VecSongs: [], HasMore: false };
+          return response(200, { code: 0, req_0: { code: 0, data: payload } });
+        }
+        if (req.module === 'music.radioProxy.MbTrackRadioSvr' && req.method === 'get_radio_track') {
+          const payload = replies.guessBatches.length
+            ? replies.guessBatches.shift()
+            : { tracks: [] };
+          return response(200, { code: 0, req_0: { code: 0, data: payload } });
         }
         throw new Error('unexpected module: ' + req.module + '/' + req.method);
       },
@@ -274,6 +296,7 @@ function makeHarness(options = {}) {
   new Function('module', 'exports', 'host', pluginCode)(moduleObj, moduleObj.exports, host);
   moduleObj.exports.activate(host);
   const auth = host.sources.registered.capabilities['auth@1'];
+  const recs = host.sources.registered.capabilities['recommendations@1'];
   function pushWsMessage(bytes, opts = {}) {
     const ids = Array.from(wsEvents.connections.keys()).filter((id) => !wsEvents.connections.get(id).closed);
     assert.ok(ids.length > 0, '应有活动的 WebSocket 连接');
@@ -292,7 +315,7 @@ function makeHarness(options = {}) {
     return ids.length ? wsEvents.connections.get(ids[ids.length - 1]) : null;
   }
   return {
-    host, storage, secrets, requests, replies, auth,
+    host, storage, secrets, requests, replies, auth, recs,
     wsEvents, wsConfig, pushWsMessage, activeWsEntry,
   };
 }
@@ -696,4 +719,111 @@ test('QQ 音乐 App 扫码：WebSocket 握手挂起会超时报错，迟到连�
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
   assert.ok(h.wsEvents.closeCalls.includes('ws-late'), '迟到的 WebSocket 连接应被关闭');
+});
+
+
+function sampleTrack(mid, name, extra = {}) {
+  return Object.assign({
+    mid,
+    id: 100000 + mid.length,
+    name,
+    singer: [{ name: '测试歌手' }],
+    album: { mid: 'alb' + mid, name: '测试专辑' },
+    interval: 201,
+    pay: { pay_play: 0 },
+    file: { size_flac: 0, size_320mp3: 0 },
+  }, extra);
+}
+
+test('推荐能力声明：雷达刷歌与猜你喜欢两个个人频道入口', async () => {
+  const h = makeHarness();
+  assert.equal(typeof h.recs.getDailySongs, 'function');
+  assert.equal(typeof h.recs.getFmChannels, 'function');
+  assert.equal(typeof h.recs.getRecommendationEntries, 'function');
+  assert.equal(typeof h.recs.getFmTracks, 'function');
+  assert.equal(typeof h.recs.reportFmFeedback, 'function');
+  const entries = await h.recs.getRecommendationEntries();
+  assert.deepEqual(entries.map((e) => [e.id, e.name, e.personal]), [
+    ['radar', '雷达刷歌', true],
+    ['guess', '猜你喜欢', true],
+  ]);
+  assert.deepEqual((await h.recs.getFmChannels()).map((e) => e.id), ['radar', 'guess']);
+});
+
+test('每日推荐：带凭证读取目录 202 并转成标准歌曲，未登录明确提示重新登录', async () => {
+  const h = makeHarness();
+  await assert.rejects(() => h.recs.getDailySongs(), /重新登录/);
+  await h.auth.smsLogin('13800138000', '123456');
+  h.replies.daily = {
+    code: 0,
+    songlist: [
+      sampleTrack('daily1', '每日一'),
+      sampleTrack('daily1', '重复条目'),
+      sampleTrack('daily2', '每日二', {
+        pay: { pay_play: 1 },
+        file: { size_flac: 1234, size_320mp3: 0 },
+      }),
+      { name: '缺少 mid' },
+    ],
+  };
+  const songs = await h.recs.getDailySongs();
+  assert.deepEqual(songs.map((s) => s.id), ['daily1', 'daily2']);
+  assert.equal(songs[0].title, '每日一');
+  assert.equal(songs[0].durationMs, 201000);
+  assert.equal(songs[0].vip, false);
+  assert.equal(songs[0].coverUrl, 'https://y.qq.com/music/photo_new/T002R300x300M000albdaily1.jpg');
+  assert.equal(songs[1].vip, true);
+  assert.equal(songs[1].quality, 'flac');
+  const req = h.requests.find((r) => r.body.req_0.method === 'uniform_get_Dissinfo');
+  assert.deepEqual(req.body.req_0.param, {
+    dirid: 202, optype: 3, tag: 1, userinfo: 0, pic_dpi: 300,
+  });
+  assert.match(req.options.headers.Cookie, /uin=10001/);
+});
+
+test('雷达刷歌：首尾续页按 Page 递增，反馈只推进当前频道游标', async () => {
+  const h = makeHarness();
+  await h.auth.smsLogin('13800138000', '123456');
+  h.replies.radarPages = [
+    { VecSongs: [{ Track: sampleTrack('radar1', '雷达一') }, { Track: sampleTrack('radar2', '雷达二') }], HasMore: true },
+    { VecSongs: [{ Track: sampleTrack('radar3', '雷达三') }], HasMore: true },
+  ];
+  const first = await h.recs.getFmTracks('radar');
+  assert.deepEqual(first.items.map((s) => s.id), ['radar1', 'radar2']);
+  assert.equal(first.hasMore, true);
+  const next = await h.recs.reportFmFeedback({ id: 'radar1' }, { mode: 'radar', action: 'play' });
+  assert.deepEqual(next.map((s) => s.id), ['radar3']);
+  const radarReqs = h.requests.filter((r) => r.body.req_0.method === 'GetRadarSong');
+  assert.deepEqual(radarReqs.map((r) => r.body.req_0.param), [
+    { Page: 1, ReqType: 0, FavSongs: [], EntranceSongs: [] },
+    { Page: 2, ReqType: 0, FavSongs: [], EntranceSongs: [] },
+  ]);
+  await assert.rejects(() => h.recs.getFmTracks('unknown'), /不支持的 QQ 音乐 FM 频道/);
+});
+
+test('猜你喜欢：调用电台 99 并连续领新批次，反馈按模式续批', async () => {
+  const h = makeHarness();
+  await h.auth.smsLogin('13800138000', '123456');
+  h.replies.guessBatches = [
+    { tracks: [sampleTrack('guess1', '猜一'), sampleTrack('guess2', '猜二')] },
+    { tracks: [sampleTrack('guess3', '猜三')] },
+  ];
+  const first = await h.recs.getFmTracks('guess');
+  assert.deepEqual(first.items.map((s) => s.id), ['guess1', 'guess2']);
+  assert.equal(first.hasMore, true);
+  const next = await h.recs.reportFmFeedback({ id: 'guess1' }, { mode: 'guess', action: 'play' });
+  assert.deepEqual(next.map((s) => s.id), ['guess3']);
+  const guessReqs = h.requests.filter((r) => r.body.req_0.method === 'get_radio_track');
+  assert.equal(guessReqs.length, 2);
+  assert.deepEqual(guessReqs[0].body.req_0.param, { id: 99, firstplay: 1, num: 15 });
+  assert.equal(await h.recs.reportFmFeedback({ id: 'x' }, { mode: 'radar-unknown' }).then((v) => v.length), 0);
+});
+
+test('推荐接口凭证失效统一转为重新登录错误', async () => {
+  const h = makeHarness();
+  await h.auth.smsLogin('13800138000', '123456');
+  h.replies.recommendErrorCode = 1000;
+  await assert.rejects(() => h.recs.getFmTracks('radar'), /重新登录/);
+  await assert.rejects(() => h.recs.getDailySongs(), /重新登录/);
+  h.replies.recommendErrorCode = null;
 });

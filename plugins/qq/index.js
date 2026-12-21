@@ -52,6 +52,18 @@ module.exports.activate = function (host) {
   var deviceCache = null;
   var playlistMap = null;
   var qrMethodMap = {};
+  var fmCursor = { uid: '', radarPage: 0, lastGuessAt: 0 };
+
+  function resetFmCursor() {
+    fmCursor = { uid: '', radarPage: 0, lastGuessAt: 0 };
+  }
+
+  function ensureFmCursor(session) {
+    var uid = String(userIdOf(session && session.credential));
+    if (fmCursor.uid !== uid) resetFmCursor();
+    fmCursor.uid = uid;
+    return fmCursor;
+  }
 
   // ---------- 基础工具 ----------
 
@@ -250,6 +262,9 @@ module.exports.activate = function (host) {
   }
 
   async function saveSessionState(session) {
+    if (fmCursor.uid && String(userIdOf(session && session.credential)) !== fmCursor.uid) {
+      resetFmCursor();
+    }
     sessionCache = session;
     if (session && session.device) {
       deviceCache = session.device;
@@ -1887,6 +1902,7 @@ module.exports.activate = function (host) {
   async function logout() {
     sessionCache = null;
     playlistMap = null;
+    resetFmCursor();
     if (deviceCache && typeof deviceCache === 'object') {
       deviceCache.sessionUid = '';
       deviceCache.sessionSid = '';
@@ -2231,6 +2247,135 @@ module.exports.activate = function (host) {
     var data = await fetchSongChunk(session, { kind: 'liked', tid: 0, dirId: 201 }, start, limit);
     var pageData = songsOfPageData(data);
     return pageOf(pageData.items, pageData.total, pageData.hasMore);
+  }
+
+  // ---------- 每日推荐与私人电台（雷达刷歌 / 猜你喜欢） ----------
+
+  function sleepMs(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function parseRecommendSongs(rows) {
+    var out = [];
+    var seen = {};
+    if (!Array.isArray(rows)) return out;
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var raw = row && typeof row === 'object' && row.Track && typeof row.Track === 'object' ? row.Track : row;
+      var song = songFromPlaylistRow(raw);
+      if (!song || seen[song.id]) continue;
+      seen[song.id] = true;
+      out.push(song);
+    }
+    return out;
+  }
+
+  function fmEntries() {
+    return [
+      {
+        id: 'radar', name: '雷达刷歌', hint: '按最近的收藏和口味连续刷歌',
+        icon: 'radar', personal: true
+      },
+      {
+        id: 'guess', name: '猜你喜欢', hint: '个性化推荐电台，越听越懂你',
+        icon: 'heart', personal: true
+      }
+    ];
+  }
+
+  function normalizeFmChannel(channelId) {
+    var id = asText(channelId);
+    if (!id) return 'radar';
+    if (id === 'radar' || id === 'guess') return id;
+    throw host.sources.error('invalid', '不支持的 QQ 音乐 FM 频道：' + id);
+  }
+
+  async function getDailySongs() {
+    var session = await requireSession();
+    var data;
+    try {
+      data = await callMusicu('music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', {
+        dirid: 202, optype: 3, tag: 1, userinfo: 0, pic_dpi: 300
+      }, session.credential);
+    } catch (e) {
+      if (isCredentialRejected(e)) throw authRequired(e.qqCode, e.qqGlobal);
+      throw e;
+    }
+    if (!data || typeof data !== 'object') {
+      throw host.sources.error('parse', 'QQ 音乐每日推荐返回格式异常');
+    }
+    if (data.code !== undefined && asInt(data.code) !== 0) {
+      throw host.sources.error('recommendation', 'QQ 音乐每日推荐暂时拿不到，稍后再试');
+    }
+    return parseRecommendSongs(Array.isArray(data.songlist) ? data.songlist : []);
+  }
+
+  async function getFmChannels() {
+    return fmEntries();
+  }
+
+  async function getRecommendationEntries() {
+    return fmEntries();
+  }
+
+  async function fetchRadarBatch(session, cursor) {
+    if (cursor.radarPage >= 100) return pageOf([], 0, false);
+    var page = cursor.radarPage + 1;
+    var data;
+    try {
+      data = await callMusicu('music.recommend.TrackRelationServer', 'GetRadarSong', {
+        Page: page, ReqType: 0, FavSongs: [], EntranceSongs: []
+      }, session.credential);
+    } catch (e) {
+      if (isCredentialRejected(e)) throw authRequired(e.qqCode, e.qqGlobal);
+      throw e;
+    }
+    if (!data || typeof data !== 'object') {
+      throw host.sources.error('parse', 'QQ 音乐雷达刷歌返回格式异常');
+    }
+    cursor.radarPage = page;
+    var items = parseRecommendSongs(Array.isArray(data.VecSongs) ? data.VecSongs : []);
+    return pageOf(items, items.length, data.HasMore === true);
+  }
+
+  async function fetchGuessBatch(session, cursor) {
+    var wait = 520 - (Date.now() - cursor.lastGuessAt);
+    if (cursor.lastGuessAt > 0 && wait > 0) await sleepMs(wait);
+    cursor.lastGuessAt = Date.now();
+    var data;
+    try {
+      data = await callMusicu('music.radioProxy.MbTrackRadioSvr', 'get_radio_track', {
+        id: 99, firstplay: 1, num: 15
+      }, session.credential);
+    } catch (e) {
+      if (isCredentialRejected(e)) throw authRequired(e.qqCode, e.qqGlobal);
+      throw e;
+    }
+    if (!data || typeof data !== 'object') {
+      throw host.sources.error('parse', 'QQ 音乐猜你喜欢返回格式异常');
+    }
+    var rows = Array.isArray(data.tracks) ? data.tracks : [];
+    var items = parseRecommendSongs(rows);
+    return pageOf(items, items.length, true);
+  }
+
+  async function fetchFmBatch(channelId) {
+    var channel = normalizeFmChannel(channelId);
+    var session = await requireSession();
+    var cursor = ensureFmCursor(session);
+    if (channel === 'radar') return await fetchRadarBatch(session, cursor);
+    return await fetchGuessBatch(session, cursor);
+  }
+
+  async function getFmTracks(channelId) {
+    return await fetchFmBatch(channelId);
+  }
+
+  async function reportFmFeedback(song, feedback) {
+    var mode = asText(feedback && feedback.mode);
+    if (mode !== 'radar' && mode !== 'guess') return [];
+    var page = await fetchFmBatch(mode);
+    return page.items;
   }
 
   // ---------- 云端写入 ----------
@@ -2715,6 +2860,13 @@ module.exports.activate = function (host) {
         getUserPlaylists: getUserPlaylists,
         getPlaylistTracks: getPlaylistTracks,
         getLikedSongs: getLikedSongs
+      },
+      'recommendations@1': {
+        getDailySongs: getDailySongs,
+        getFmChannels: getFmChannels,
+        getRecommendationEntries: getRecommendationEntries,
+        getFmTracks: getFmTracks,
+        reportFmFeedback: reportFmFeedback
       },
       'mutations@1': {
         likeSong: likeSong,
