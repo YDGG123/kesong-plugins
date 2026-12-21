@@ -5,7 +5,7 @@
 本文档用于公开说明可颂音乐中 **QQ 音乐账号登录**能力的参考来源、参考范围与许可证信息，适用于：
 
 - 官方插件 `kesong-qq`（`plugins/qq/index.js`）中的微信扫码、手机 QQ 扫码与手机号验证码登录实现；
-- 可颂音乐宿主（App）中的通用短信登录弹层与腾讯安全验证页入口（`lib/features/plugins/auth/plugin_auth_models.dart`、`plugin_account_manager.dart`、`ui/plugin_login_sheet.dart`）。
+- 可颂音乐宿主（App）中的通用短信登录弹层、应用内隔离网页弹层与腾讯安全验证页入口（`lib/features/plugins/auth/plugin_auth_models.dart`、`plugin_account_manager.dart`、`ui/plugin_login_sheet.dart`）。
 
 相关实现均为独立编写的 Dart / JavaScript 代码；下方开源项目用于确认公开协议流程、接口参数、返回结构与错误码语义，**没有直接复制或翻译其源码文件**。仅包含对第三方公开协议事实与错误码含义的参考。若后续需要直接复用其中代码，应同时遵守对应项目的许可证（尤其是 GPL-3.0 的署名与相同方式共享要求）。
 
@@ -41,7 +41,7 @@
   - `trustedCaptchaUrl` 仅接受腾讯官方 HTTPS 域名（`qq.com`、`tencent.com` 及其子域，端口 443）。
 - 宿主侧：
   - `PluginSmsCodeResult` 解析插件的 `{retryAfterMs, captchaUrl}` 返回，并对 `captchaUrl` 做同样的腾讯官方 HTTPS 域名白名单校验；
-  - `PluginLoginSheet` 在需要安全验证时显示「去安全验证」入口，通过系统浏览器打开官方页面，用户完成后可重新获取验证码，不自动绕过。
+  - `PluginLoginSheet` 在需要安全验证时显示「去安全验证」入口，通过宿主已有的应用内隔离网页弹层（`pluginWebSessionProvider`：iOS 临时 `WKWebsiteDataStore.nonPersistent()` / Android 独立 WebView）打开腾讯官方页面；用户本人完成验证后点「我已完成验证」返回并重新获取验证码，不自动绕过。
 - 测试：
   - 插件：`tests/qq-login.test.js`（Node 内置测试运行器，覆盖发码、验证码登录、安全验证、错误码、`loginType` 推断与边界输入）；
   - 宿主：`test/plugin_auth_test.dart`、`test/plugin_login_ui_test.dart`（安全验证地址校验、验证入口、打开失败提示与验证后重试）。
