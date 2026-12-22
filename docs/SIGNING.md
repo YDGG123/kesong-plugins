@@ -17,7 +17,7 @@
 - `contentDigest` 算法与客户端一致：排除顶层 `kesong.sig.json` 后，对包内文件路径与内容计算 SHA-256 摘要（见可颂音乐仓库 `lib/features/plugins/manager/plugin_package.dart`）。
 - 签名消息是 `signedDigest` 的 UTF-8 字节（64 个十六进制字符）。
 - 官方 keyId 为 `kesong-official-v1`；对应公钥内置在客户端 `lib/features/plugins/models/plugin_signature.dart`。
-- 签名私钥种子（32 字节）只在维护者设备 `~/Desktop/KesongSigning/kesong-plugin-signing.seed` 与离线备份中，不入任何仓库。
+- 签名私钥种子（32 字节）由维护者离线保管，不入任何仓库。
 
 ## 构建与签名步骤
 
@@ -26,7 +26,7 @@
 ```bash
 # 1. 生成/写入插件目录内的 kesong.sig.json（官方插件需用官方私钥）
 dart run tool/sign_plugin.dart <插件目录> \
-  --key ~/Desktop/KesongSigning/kesong-plugin-signing.seed \
+  --key <私钥种子文件> \
   --key-id kesong-official-v1
 
 # 2. 打包（pack_plugin 会校验签名与 contentDigest 一致，不一致直接失败）
@@ -34,7 +34,7 @@ dart run tool/pack_plugin.dart <插件目录> --out build/plugins/<id>-<version>
 
 # 或一步签名打包（不写入源目录，只把生成的 sig 放进包内）
 dart run tool/pack_plugin.dart <插件目录> \
-  --sign-key ~/Desktop/KesongSigning/kesong-plugin-signing.seed \
+  --sign-key <私钥种子文件> \
   --out build/plugins/<id>-<version>.mplugin
 ```
 
