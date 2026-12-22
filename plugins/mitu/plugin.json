@@ -2,7 +2,7 @@
   "plugin": 1,
   "id": "kesong-mitu",
   "name": "米兔补源",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "host": ">=1.0.3 <2.0.0",
   "main": "index.js",
   "author": "可颂",
@@ -12,8 +12,8 @@
     "net"
   ],
   "hosts": [
-    "api.qqmp3.vip",
     "www.qqmp3.vip",
+    "qqmp3.vip",
     "*.kuwo.cn",
     "*.kuwo.com.cn"
   ],

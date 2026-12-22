@@ -42,26 +42,108 @@ module.exports.activate = function (host) {
       .filter(function (item) { return !!item; });
   }
 
-  function hasBadMarker(title, candidateTitle) {
-    var original = String(title == null ? '' : title).toLowerCase();
-    var candidate = String(candidateTitle == null ? '' : candidateTitle).toLowerCase();
-    for (var i = 0; i < BAD_MARKERS.length; i++) {
-      var word = BAD_MARKERS[i];
-      if (candidate.indexOf(word) >= 0 && original.indexOf(word) < 0) return true;
+  var VERSION_MARKERS = BAD_MARKERS.concat([
+    'inst', 'ver', 'version', 'demo', 'acoustic', 'tv size', 'tvsize'
+  ]);
+
+  function hasMarkerWord(text, word) {
+    var source = String(text == null ? '' : text).toLowerCase();
+    var search = String(word == null ? '' : word).toLowerCase();
+    if (!source || !search) return false;
+    var from = 0;
+    while (from <= source.length - search.length) {
+      var idx = source.indexOf(search, from);
+      if (idx < 0) return false;
+      var before = idx > 0 ? source.charAt(idx - 1) : '';
+      var after = idx + search.length < source.length
+        ? source.charAt(idx + search.length)
+        : '';
+      var wordChar = /[a-z0-9]/;
+      if (!wordChar.test(before) && !wordChar.test(after)) return true;
+      from = idx + 1;
     }
     return false;
   }
 
-  function scoreCandidate(title, artist, candidateTitle, candidateArtist) {
+  // 目标与候选的版本标记必须一致，避免 Live / Inst. / 伴奏 / 翻唱被主标题匹配放行。
+  function hasBadMarker(title, candidateTitle) {
+    var original = String(title == null ? '' : title);
+    var candidate = String(candidateTitle == null ? '' : candidateTitle);
+    for (var i = 0; i < VERSION_MARKERS.length; i++) {
+      var marker = VERSION_MARKERS[i];
+      if (hasMarkerWord(original, marker) !== hasMarkerWord(candidate, marker)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function splitTitle(raw) {
+    var text = String(raw == null ? '' : raw);
+    var main = text.replace(/[\(（\[【][^\)）\]】]*[\)）\]】]/g, ' ');
+    return { text: text, main: normalize(main), full: normalize(text) };
+  }
+
+  function isVersionAlias(normalized) {
+    for (var i = 0; i < VERSION_MARKERS.length; i++) {
+      var marker = normalize(VERSION_MARKERS[i]);
+      if (marker && normalized.indexOf(marker) >= 0) return true;
+    }
+    return false;
+  }
+
+  // 标题归一化变体：主标题、完整标题、括号内的别名（如 "아니 (Not)" → "아니" / "not"）。
+  // 括号里的 Live / Inst. / 伴奏 / 翻唱等版本词不作为别名，避免匹配到不同版本。
+  function titleVariants(raw) {
+    var parts = splitTitle(raw);
+    var out = [];
+    if (parts.main) out.push(parts.main);
+    if (parts.full && out.indexOf(parts.full) < 0) out.push(parts.full);
+    var re = /[\(（\[【]([^\)）\]】]*)[\)）\]】]/g;
+    var match;
+    while ((match = re.exec(parts.text))) {
+      var aliases = String(match[1] || '').split(/[\/,，、]/);
+      for (var i = 0; i < aliases.length; i++) {
+        var value = normalize(aliases[i]);
+        if (!value || out.indexOf(value) >= 0) continue;
+        if (isVersionAlias(value)) continue;
+        out.push(value);
+      }
+    }
+    return out;
+  }
+
+  function scoreTitle(title, candidateTitle) {
     var wanted = normalize(title);
     var got = normalize(candidateTitle);
     if (!wanted || !got) return -1000;
-    var score = 0;
-    if (got === wanted) score += 12;
-    else if (got.indexOf(wanted) >= 0) score += 5;
-    else if (wanted.indexOf(got) >= 0) score += 2;
-    else return -1000;
-    if (hasBadMarker(title, candidateTitle)) score -= 30;
+    if (got === wanted) return 12;
+    var wantedVariants = titleVariants(title);
+    var gotVariants = titleVariants(candidateTitle);
+    var i;
+    var j;
+    for (i = 0; i < wantedVariants.length; i++) {
+      for (j = 0; j < gotVariants.length; j++) {
+        if (wantedVariants[i] === gotVariants[j]) return 11;
+      }
+    }
+    if (got.indexOf(wanted) >= 0) return 8;
+    if (wanted.indexOf(got) >= 0) return 4;
+    for (i = 0; i < wantedVariants.length; i++) {
+      for (j = 0; j < gotVariants.length; j++) {
+        var a = wantedVariants[i];
+        var b = gotVariants[j];
+        if (a.length >= 2 && b.indexOf(a) >= 0) return 5;
+        if (b.length >= 2 && a.indexOf(b) >= 0) return 4;
+      }
+    }
+    return -1000;
+  }
+
+  function scoreCandidate(title, artist, candidateTitle, candidateArtist) {
+    var score = scoreTitle(title, candidateTitle);
+    if (score <= -1000) return -1000;
+    if (hasBadMarker(title, candidateTitle)) return -1000;
     var wantedArtists = artistTokens(artist);
     var gotArtists = artistTokens(candidateArtist);
     if (wantedArtists.length > 0) {
@@ -196,7 +278,7 @@ module.exports.activate = function (host) {
     id: SOURCE_ID,
     capabilities: {
       'playback.audio@1': {
-        qualities: ['standard', 'high', 'lossless'],
+        qualities: ['standard', 'high'],
         foreignSongs: true,
         foreignSources: ['qq', 'netease', 'kugou', 'kuwo'],
         timeoutMs: 45000,

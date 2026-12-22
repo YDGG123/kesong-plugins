@@ -93,6 +93,8 @@ const SONG = {
 
 test('煎饼搜：取访客 Cookie、POST 搜索、跟随跳转并拒绝翻唱版本', async () => {
   const plugin = loadPlugin('jbsou');
+  assert.equal(plugin.manifest.version, '1.0.2');
+  assert.deepEqual(plugin.capability.qualities, ['standard', 'high']);
   assert.deepEqual(plugin.capability.foreignSources, ['qq', 'netease', 'kugou', 'kuwo']);
   assert.equal(plugin.capability.foreignSongs, true);
   assert.ok(plugin.manifest.hosts.includes('www.jbsou.cn'));
@@ -218,6 +220,8 @@ test('煎饼搜：403 时刷新 Cookie 重试，并拒绝不支持的来源', as
 
 test('布谷：搜索匹配歌手、405 时改用 Range 探测，并拒绝翻唱与错歌手', async () => {
   const plugin = loadPlugin('buguyy');
+  assert.equal(plugin.manifest.version, '1.0.2');
+  assert.deepEqual(plugin.capability.qualities, ['standard', 'high']);
   plugin.setHandler(async (req) => {
     if (req.url === 'https://buguyy.top/api/search') {
       assert.equal(req.options.query.keyword, '晴天');
@@ -261,11 +265,14 @@ test('布谷：搜索匹配歌手、405 时改用 Range 探测，并拒绝翻唱
 
 test('米兔：组合关键词搜索、把 http 地址升级为 https 并校验解析返回', async () => {
   const plugin = loadPlugin('mitu');
+  assert.equal(plugin.manifest.version, '1.0.2');
+  assert.deepEqual(plugin.capability.qualities, ['standard', 'high']);
   plugin.setHandler(async (req) => {
-    if (req.url === 'https://api.qqmp3.vip/api/songs.php') {
+    if (req.url === 'https://www.qqmp3.vip/api/songs.php') {
       assert.equal(req.options.query.keyword, '晴天 周杰伦');
       assert.equal(req.options.query.type, 'search');
       assert.equal(req.options.headers.Origin, 'https://www.qqmp3.vip');
+      assert.match(req.options.headers['User-Agent'], /iPhone/);
       return makeResponse({
         code: 200,
         data: [
@@ -274,7 +281,7 @@ test('米兔：组合关键词搜索、把 http 地址升级为 https 并校验�
         ],
       });
     }
-    if (req.url === 'https://api.qqmp3.vip/api/kw.php') {
+    if (req.url === 'https://www.qqmp3.vip/api/kw.php') {
       assert.equal(req.options.query.rid, '50');
       assert.equal(req.options.query.type, 'json');
       assert.equal(req.options.query.level, 'exhigh');
@@ -295,10 +302,10 @@ test('米兔：组合关键词搜索、把 http 地址升级为 https 并校验�
   assert.equal(result.partial, false);
 
   plugin.setHandler(async (req) => {
-    if (req.url === 'https://api.qqmp3.vip/api/songs.php') {
+    if (req.url === 'https://www.qqmp3.vip/api/songs.php') {
       return makeResponse({ code: 200, data: [{ rid: '9', name: '晴天', artist: '周杰伦' }] });
     }
-    if (req.url === 'https://api.qqmp3.vip/api/kw.php') {
+    if (req.url === 'https://www.qqmp3.vip/api/kw.php') {
       return makeResponse({ code: 500, msg: '解析失败', data: {} });
     }
     throw new Error('意外的请求：' + req.url);
@@ -306,5 +313,209 @@ test('米兔：组合关键词搜索、把 http 地址升级为 https 并校验�
   await assert.rejects(
     () => plugin.capability.getAudioSource(SONG, 'high'),
     (err) => err.code === 'no-stream' && /解析失败/.test(err.message),
+  );
+});
+
+const KOREAN_SONG = {
+  id: 'kugou:NOT',
+  title: '아니 (Not)',
+  artists: [{ name: 'PUNCH' }],
+  durationMs: 223000,
+  source: 'kugou',
+};
+
+test('煎饼搜：括号别名（아니 (Not)）可匹配主标题或英文别名，仍拒绝 Inst. 版本', async () => {
+  const plugin = loadPlugin('jbsou');
+  let target = 'orig';
+  plugin.setHandler(async (req) => {
+    if (req.url === 'https://www.jbsou.cn/' && !req.options.method) {
+      return makeResponse('document.cookie="mk_visit=korean-cookie;path=/";');
+    }
+    if (req.url === 'https://www.jbsou.cn/' && req.options.method === 'POST') {
+      assert.equal(req.options.form.input, '아니 (Not) PUNCH');
+      assert.equal(req.options.form.type, 'kugou');
+      const data = target === 'orig'
+        ? [
+            { name: '아니 (Inst.)', artist: 'PUNCH', url: 'api.php?get=url&id=inst' },
+            { name: '아니', artist: 'PUNCH', url: 'api.php?get=url&id=orig' },
+          ]
+        : [
+            { name: '아니 (Inst.)', artist: 'PUNCH', url: 'api.php?get=url&id=inst' },
+            { name: 'Not', artist: 'PUNCH', url: 'api.php?get=url&id=alias' },
+          ];
+      return makeResponse({ data });
+    }
+    if (req.url === 'https://www.jbsou.cn/api.php?get=url&id=orig') {
+      return audioResponse('https://fsandroid.kugou.com/not-orig.mp3', {
+        range: 'bytes 0-0/7368840',
+      });
+    }
+    if (req.url === 'https://www.jbsou.cn/api.php?get=url&id=alias') {
+      return audioResponse('https://fsandroid.kugou.com/not-alias.mp3', {
+        range: 'bytes 0-0/7368840',
+      });
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+
+  const byMainTitle = await plugin.capability.getAudioSource(KOREAN_SONG, 'lossless');
+  assert.equal(byMainTitle.url, 'https://fsandroid.kugou.com/not-orig.mp3');
+  assert.equal(byMainTitle.partial, false);
+  assert.equal(byMainTitle.bitrate, 264000);
+  assert.ok(!plugin.requests.some((req) => req.url.endsWith('id=inst')));
+
+  target = 'alias';
+  const byAlias = await plugin.capability.getAudioSource(KOREAN_SONG, 'lossless');
+  assert.equal(byAlias.url, 'https://fsandroid.kugou.com/not-alias.mp3');
+  assert.ok(!plugin.requests.some((req) => req.url.endsWith('id=inst')));
+});
+
+test('煎饼搜：别名匹配不会放过不同歌手的同名歌曲', async () => {
+  const plugin = loadPlugin('jbsou');
+  plugin.setHandler(async (req) => {
+    if (req.url === 'https://www.jbsou.cn/' && !req.options.method) {
+      return makeResponse('document.cookie="mk_visit=korean-cookie;path=/";');
+    }
+    if (req.url === 'https://www.jbsou.cn/' && req.options.method === 'POST') {
+      return makeResponse({
+        data: [
+          { name: '아니', artist: '其他歌手', url: 'api.php?get=url&id=bad' },
+          { name: 'Not', artist: 'OTHER', url: 'api.php?get=url&id=bad2' },
+        ],
+      });
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+  await assert.rejects(
+    () => plugin.capability.getAudioSource(KOREAN_SONG, 'lossless'),
+    (err) => err.code === 'no-stream',
+  );
+});
+
+test('布谷：括号别名歌曲匹配主标题并过滤 Inst. 版本', async () => {
+  const plugin = loadPlugin('buguyy');
+  plugin.setHandler(async (req) => {
+    if (req.url === 'https://buguyy.top/api/search') {
+      assert.equal(req.options.query.keyword, '아니 (Not)');
+      return makeResponse({
+        data: [
+          { id: 'inst', title: '아니 (Inst.)', singer: 'PUNCH' },
+          { id: 'orig', title: '아니', singer: 'PUNCH' },
+        ],
+      });
+    }
+    if (req.url === 'https://buguyy.top/api/geturl') {
+      assert.equal(req.options.query.id, 'orig');
+      return makeResponse({ url: 'http://car-er.kuwo.cn/not.mp3' });
+    }
+    if (req.url === 'https://car-er.kuwo.cn/not.mp3' && req.options.method === 'HEAD') {
+      return audioResponse('https://car-er.kuwo.cn/not.mp3');
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+  const result = await plugin.capability.getAudioSource(KOREAN_SONG, 'high');
+  assert.equal(result.url, 'https://car-er.kuwo.cn/not.mp3');
+});
+
+test('米兔：改用 www 主站与移动 UA，括号别名歌曲匹配且 Inst. 被过滤', async () => {
+  const plugin = loadPlugin('mitu');
+  plugin.setHandler(async (req) => {
+    if (req.url.startsWith('https://www.qqmp3.vip/')) {
+      assert.match(req.options.headers['User-Agent'], /iPhone/);
+      assert.equal(req.options.headers.Referer, 'https://www.qqmp3.vip/');
+    }
+    if (req.url === 'https://www.qqmp3.vip/api/songs.php') {
+      assert.equal(req.options.query.keyword, '아니 (Not) PUNCH');
+      return makeResponse({
+        code: 200,
+        data: [
+          { rid: 'inst', name: '아니 (Inst.)', artist: 'PUNCH' },
+          { rid: 'orig', name: '아니', artist: 'PUNCH' },
+        ],
+      });
+    }
+    if (req.url === 'https://www.qqmp3.vip/api/kw.php') {
+      assert.equal(req.options.query.rid, 'orig');
+      return makeResponse({
+        code: 200,
+        data: { url: 'http://car-er.kuwo.cn/mitu-not.mp3', lrc: '' },
+      });
+    }
+    if (req.url === 'https://car-er.kuwo.cn/mitu-not.mp3' && req.options.method === 'HEAD') {
+      return audioResponse('https://car-er.kuwo.cn/mitu-not.mp3');
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+  const result = await plugin.capability.getAudioSource(KOREAN_SONG, 'lossless');
+  assert.equal(result.url, 'https://car-er.kuwo.cn/mitu-not.mp3');
+  assert.ok(!plugin.requests.some((req) => req.url === 'https://www.qqmp3.vip/api/kw.php' && req.options.query.rid === 'inst'));
+});
+
+test('米兔：搜索被 WAF 403 时给出网络错误', async () => {
+  const plugin = loadPlugin('mitu');
+  plugin.setHandler(async (req) => {
+    if (req.url === 'https://www.qqmp3.vip/api/songs.php') {
+      return makeResponse('forbidden', { status: 403 });
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+  await assert.rejects(
+    () => plugin.capability.getAudioSource(SONG, 'high'),
+    (err) => err.code === 'network' && /403/.test(err.message),
+  );
+});
+
+test('煎饼搜：目标标注 Live 时不会用普通版顶替，且歌名含 live 子串不误判', async () => {
+  const liveSong = {
+    id: 'kugou:QT-LIVE',
+    title: '晴天 (Live)',
+    artists: [{ name: '周杰伦' }],
+    durationMs: 269000,
+    source: 'kugou',
+  };
+  const plugin = loadPlugin('jbsou');
+  plugin.setHandler(async (req) => {
+    if (req.url === 'https://www.jbsou.cn/' && !req.options.method) {
+      return makeResponse('document.cookie="mk_visit=live-cookie;path=/";');
+    }
+    if (req.url === 'https://www.jbsou.cn/' && req.options.method === 'POST') {
+      return makeResponse({
+        data: [
+          { name: '晴天', artist: '周杰伦', url: 'api.php?get=url&id=studio' },
+          { name: '晴天 (伴奏)', artist: '周杰伦', url: 'api.php?get=url&id=inst' },
+        ],
+      });
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+  await assert.rejects(
+    () => plugin.capability.getAudioSource(liveSong, 'lossless'),
+    (err) => err.code === 'no-stream',
+  );
+  assert.ok(!plugin.requests.some((req) => req.url.endsWith('id=studio')));
+
+  const alivePlugin = loadPlugin('jbsou');
+  alivePlugin.setHandler(async (req) => {
+    if (req.url === 'https://www.jbsou.cn/' && !req.options.method) {
+      return makeResponse('document.cookie="mk_visit=alive-cookie;path=/";');
+    }
+    if (req.url === 'https://www.jbsou.cn/' && req.options.method === 'POST') {
+      return makeResponse({
+        data: [
+          { name: 'Alive (Live)', artist: '测试歌手', url: 'api.php?get=url&id=live' },
+        ],
+      });
+    }
+    if (req.url === 'https://www.jbsou.cn/api.php?get=url&id=live') {
+      return audioResponse('https://fsandroid.kugou.com/alive.mp3');
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+  await assert.rejects(
+    () => alivePlugin.capability.getAudioSource(
+      { id: 'kugou:ALIVE', title: 'Alive', artists: [{ name: '测试歌手' }], durationMs: 200000, source: 'kugou' },
+      'high',
+    ),
+    (err) => err.code === 'no-stream',
   );
 });

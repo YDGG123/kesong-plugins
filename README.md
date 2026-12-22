@@ -27,7 +27,6 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 
 | 插件 id | 来源 id | 能力 |
 |---|---|---|
-| `kesong-kuwo` | `kuwo` | 搜索、取流、歌词 |
 | `kesong-qq` | `qq` | 搜索、vkey 取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
 | `kesong-vkeys` | `vkeys` | QQ 音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-haitang` | `haitang` | 酷我音乐的社区备用音源（`foreignSongs: true`） |

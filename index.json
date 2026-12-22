@@ -3,15 +3,6 @@
   "name": "可颂官方插件源",
   "plugins": [
     {
-      "id": "kesong-kuwo",
-      "version": "1.0.1",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-kuwo-1.0.1.mplugin",
-      "sha256": "4e1d930f531381ddf79b5d0ca505fdd2da12bab1f7ec8826d8567044a45a253b",
-      "name": "酷我音乐",
-      "author": "可颂",
-      "description": "搜索、取流与歌词。"
-    },
-    {
       "id": "kesong-qq",
       "version": "1.4.0",
       "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-qq-1.4.0.mplugin",
