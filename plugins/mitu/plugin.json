@@ -1,0 +1,31 @@
+{
+  "plugin": 1,
+  "id": "kesong-mitu",
+  "name": "米兔补源",
+  "version": "1.0.0",
+  "host": ">=1.0.3 <2.0.0",
+  "main": "index.js",
+  "author": "可颂",
+  "description": "可颂官方纯音源插件：通过米兔音乐为 QQ、酷狗、酷我、网易云音乐补完整音源地址。",
+  "homepage": "https://github.com/YDGG123/kesong",
+  "permissions": [
+    "net"
+  ],
+  "hosts": [
+    "api.qqmp3.vip",
+    "www.qqmp3.vip",
+    "*.kuwo.cn",
+    "*.kuwo.com.cn"
+  ],
+  "sources": [
+    {
+      "id": "mitu",
+      "name": "米兔",
+      "shortName": "米兔",
+      "color": "#6E9FD0",
+      "requires": [
+        "playback.audio@1"
+      ]
+    }
+  ]
+}

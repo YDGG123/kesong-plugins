@@ -1,0 +1,31 @@
+{
+  "plugin": 1,
+  "id": "kesong-buguyy",
+  "name": "布谷补源",
+  "version": "1.0.0",
+  "host": ">=1.0.3 <2.0.0",
+  "main": "index.js",
+  "author": "可颂",
+  "description": "可颂官方纯音源插件：通过布谷音乐为 QQ、酷狗、酷我、网易云音乐补完整音源地址。",
+  "homepage": "https://github.com/YDGG123/kesong",
+  "permissions": [
+    "net"
+  ],
+  "hosts": [
+    "buguyy.top",
+    "www.buguyy.top",
+    "*.kuwo.cn",
+    "*.kuwo.com.cn"
+  ],
+  "sources": [
+    {
+      "id": "buguyy",
+      "name": "布谷",
+      "shortName": "布谷",
+      "color": "#6F9B7C",
+      "requires": [
+        "playback.audio@1"
+      ]
+    }
+  ]
+}

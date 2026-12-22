@@ -23,7 +23,7 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 }
 ```
 
-### 当前官方插件（v1.0.1 / kugou v1.0.7）
+### 当前官方插件
 
 | 插件 id | 来源 id | 能力 |
 |---|---|---|
@@ -31,6 +31,9 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 | `kesong-qq` | `qq` | 搜索、vkey 取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
 | `kesong-vkeys` | `vkeys` | QQ 音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-haitang` | `haitang` | 酷我音乐的社区备用音源（`foreignSongs: true`） |
+| `kesong-jbsou` | `jbsou` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
+| `kesong-buguyy` | `buguyy` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
+| `kesong-mitu` | `mitu` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-kugou` | `kugou` | 搜索、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
 
 > 待发布：`index.json` 里的下载地址按 `YDGG123/kesong-plugins` 仓库 `plugins-v1.0.0` Release 填写，对应 `.mplugin` 与 `sha256` 已在本地产出并校验；正式发布该仓库与 Release 前，这些地址尚不可下载。
@@ -47,6 +50,6 @@ QQ 音乐插件中四种登录方式与每日推荐 / 猜你喜欢（听歌模�
 
 ## 发布原则
 
-- 保留来源 id（`kugou` / `qq` / `kuwo` / `vkeys` / `haitang`）只能由官方签名插件使用。
+- 保留来源 id（`kugou` / `qq` / `kuwo` / `vkeys` / `haitang` / `jbsou` / `buguyy` / `mitu`）只能由官方签名插件使用。
 - 每次发布构建产物后更新 `index.json` 中对应条目的 `version`、`url`、`sha256`、`updateURL`。
 - 不提交私钥、`build/` 产物目录或签名用的临时文件。
