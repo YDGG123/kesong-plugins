@@ -535,7 +535,6 @@ module.exports.activate = function (host) {
   var ZZC_HEAD_INDEXES = [23, 14, 6, 36, 16, 7, 19];
   var ZZC_TAIL_INDEXES = [16, 1, 32, 12, 19, 27, 8, 5];
   var ZZC_MASK = [89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179];
-  var ZZC_UIN_SLOT = '"__KESONG_RAW_UIN__"';
 
   async function zzcSign(bodyText) {
     // 统一走 {hex} 传字节，避免 JS 数组跨宿主桥时的类型差异。
@@ -559,31 +558,28 @@ module.exports.activate = function (host) {
     return ('zzc' + part1 + kept + part2).toLowerCase();
   }
 
-  function buildSignedAppComm(credential) {
+  // 签名路账号公参：与 HelperNext 真机验证过的 Web 档案一致（format/inCharset/outCharset/notice + uin 字符串 + g_tk + cv/ct/platform/needNewCode）。
+  function buildSignedWebComm(credential) {
     var key = asText(credential && credential.musickey);
-    var comm = { ct: 20, cv: 1770, tmeAppID: 'qqmusic' };
-    var uid = userIdOf(credential);
-    if (/^[1-9]\d{0,19}$/.test(uid)) {
-      // uin 必须是 JSON 整数字面量：长 id 直接拼原始数字，不能变成字符串或丢精度。
-      comm.uin = '__KESONG_RAW_UIN__';
-    }
-    comm.g_tk = hash33(key, 5381);
-    if (intOrNull(credential && credential.loginType) === 1 || /^W_X/.test(key)) {
-      comm.tmeLoginType = 1;
-    }
-    return { comm: comm, rawUin: uid };
+    return {
+      format: 'json',
+      inCharset: 'utf-8',
+      outCharset: 'utf-8',
+      notice: 0,
+      uin: userIdOf(credential) || '0',
+      g_tk: hash33(key, 5381),
+      cv: 4747474,
+      ct: 24,
+      platform: 'yqq.json',
+      needNewCode: 1
+    };
   }
 
   async function callFeedbackSigned(method, param, credential, timeout) {
-    var built = buildSignedAppComm(credential);
-    var envelope = {
-      comm: built.comm,
+    var body = JSON.stringify({
+      comm: buildSignedWebComm(credential),
       req_0: { module: DISLIKE_MODULE, method: method, param: param || {} }
-    };
-    var body = JSON.stringify(envelope);
-    if (built.comm.uin === '__KESONG_RAW_UIN__') {
-      body = body.replace(ZZC_UIN_SLOT, built.rawUin);
-    }
+    });
     var sign = await zzcSign(body);
     var headers = {
       'User-Agent': UA_BROWSER,
@@ -2731,7 +2727,10 @@ module.exports.activate = function (host) {
     var cursor = '';
     for (var page = 1; page <= 100; page++) {
       var param = { Cmd: 3, Page: page };
-      if (cursor) param.SongLastid = cursor;
+      if (cursor) {
+        var cursorNum = Number(cursor);
+        param.SongLastid = Number.isSafeInteger(cursorNum) ? cursorNum : cursor;
+      }
       var data = await callDislike('GetDislikeList', param, session, '不喜欢列表');
       checkDislikeRetcode(data, '不喜欢列表');
       var rows = Array.isArray(data.Songs) ? data.Songs : [];
@@ -2772,7 +2771,7 @@ module.exports.activate = function (host) {
       if (!/^[1-9]\d{0,39}$/.test(id)) continue;
       if (seen[id]) continue;
       seen[id] = true;
-      songs.push({ ID: id, Name: asText(item.name), IdType: 1 });
+      songs.push({ ID: id, IdType: 1 });
     }
     if (!songs.length) throw new Error('缺少 QQ 音乐数字歌曲 ID，无法同步到账号');
     var what = add ? '添加不喜欢' : '取消不喜欢';

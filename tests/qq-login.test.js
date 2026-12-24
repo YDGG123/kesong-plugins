@@ -957,20 +957,26 @@ test('不喜欢列表：未登录要求登录，按页拉取并解析「歌手 -
     assert.equal(typeof call.rawBody, 'string');
     assert.equal(call.options.headers['Content-Type'], 'application/json');
     assert.match(call.options.headers.Cookie, /uin=10001/);
-    assert.equal(call.body.comm.ct, 20);
-    assert.equal(call.body.comm.cv, 1770);
-    assert.equal(call.body.comm.tmeAppID, 'qqmusic');
-    const cookieKey = /qm_keyst=([^;]+)/.exec(call.options.headers.Cookie)[1];
-    assert.equal(call.body.comm.g_tk, expectedHash33(cookieKey, 5381));
-    assert.equal(call.body.comm.tmeLoginType, 1, 'W_X 微信凭证要带 tmeLoginType=1');
-    assert.match(call.rawBody, /"uin":10001,/);
+    assert.deepEqual(call.body.comm, {
+      format: 'json',
+      inCharset: 'utf-8',
+      outCharset: 'utf-8',
+      notice: 0,
+      uin: '10001',
+      g_tk: expectedHash33(/qm_keyst=([^;]+)/.exec(call.options.headers.Cookie)[1], 5381),
+      cv: 4747474,
+      ct: 24,
+      platform: 'yqq.json',
+      needNewCode: 1,
+    });
+    assert.match(call.rawBody, /"uin":"10001"/);
     assert.equal(call.rawBody.includes('__KESONG_'), false);
     const sign = new URL(call.url).searchParams.get('sign');
     assert.equal(sign, expectedZzcSign(call.rawBody));
   }
   assert.equal(calls[0].body.req_0.module, 'music.feedback.FeedbackBlack');
   assert.deepEqual(calls[0].body.req_0.param, { Cmd: 3, Page: 1 });
-  assert.deepEqual(calls[1].body.req_0.param, { Cmd: 3, Page: 2, SongLastid: '106585341' });
+  assert.deepEqual(calls[1].body.req_0.param, { Cmd: 3, Page: 2, SongLastid: 106585341 });
 });
 
 test('不喜欢列表：服务端报错、缺少 Retcode 与游标不前进时明确失败或收尾', async () => {
@@ -991,7 +997,7 @@ test('不喜欢列表：服务端报错、缺少 Retcode 与游标不前进时�
   assert.equal(list.length, 1);
 });
 
-test('不喜欢写入：AddDislike / CancelDislike 只写数字歌曲 ID 与展示名，并校验 Retcode', async () => {
+test('不喜欢写入：AddDislike / CancelDislike 只写数字歌曲 ID 与 IdType，并校验 Retcode', async () => {
   const h = makeHarness();
   await assert.rejects(
     () => h.mut.editDislikes(true, [{ hash: '106585340', name: '周杰伦 - 稻香' }]),
@@ -1008,17 +1014,19 @@ test('不喜欢写入：AddDislike / CancelDislike 只写数字歌曲 ID 与展�
   assert.equal(add.length, 1);
   assert.equal(add[0].body.req_0.module, 'music.feedback.FeedbackBlack');
   assert.deepEqual(add[0].body.req_0.param, {
-    Songs: [{ ID: '106585340', Name: '周杰伦 - 稻香', IdType: 1 }],
+    Songs: [{ ID: '106585340', IdType: 1 }],
   });
   assert.match(String(add[0].url), /musics\.fcg\?_=\d+&sign=zzc[a-z0-9]+$/);
   assert.equal(new URL(add[0].url).searchParams.get('sign'), expectedZzcSign(add[0].rawBody));
-  assert.equal(add[0].body.comm.ct, 20);
+  assert.equal(add[0].body.comm.ct, 24);
+  assert.equal(add[0].body.comm.platform, 'yqq.json');
+  assert.equal(add[0].body.comm.uInfo, undefined);
 
   await h.mut.editDislikes(false, [{ hash: '106585341', name: '晴天' }]);
   const cancel = h.requests.filter((r) => r.body.req_0.method === 'CancelDislike');
   assert.equal(cancel.length, 1);
   assert.deepEqual(cancel[0].body.req_0.param, {
-    Songs: [{ ID: '106585341', Name: '晴天', IdType: 1 }],
+    Songs: [{ ID: '106585341', IdType: 1 }],
   });
 
   await assert.rejects(() => h.mut.editDislikes(true, []), /缺少 QQ 音乐数字歌曲 ID/);
@@ -1045,14 +1053,16 @@ test('不喜欢写入：AddDislike / CancelDislike 只写数字歌曲 ID 与展�
 });
 
 
-test('不喜欢签名路：QQ 凭证不带 tmeLoginType，信封/业务错误与登录失效区分清楚', async () => {
+test('不喜欢签名路：Web 账号档案与 g_tk 正确，信封/业务错误与登录失效区分清楚', async () => {
   const h = makeHarness();
   h.replies.login.item.data.musickey = 'QQ_MUSIC_KEY';
   h.replies.login.item.data.loginType = 2;
   await h.auth.smsLogin('13800138000', '123456');
   await h.mut.getDislikes();
   const first = signedFeedbackCalls(h).at(-1);
-  assert.equal(first.body.comm.tmeLoginType, undefined);
+  assert.equal(first.body.comm.ct, 24);
+  assert.equal(first.body.comm.cv, 4747474);
+  assert.equal(first.body.comm.uin, '10001');
   assert.equal(first.body.comm.g_tk, expectedHash33('QQ_MUSIC_KEY', 5381));
 
   // 信封层 10006 原样暴露失败码，不能被当成登录失效。
