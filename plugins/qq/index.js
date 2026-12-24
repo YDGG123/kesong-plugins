@@ -1963,7 +1963,10 @@ module.exports.activate = function (host) {
       qqSinger: singers.join('、'),
       qqAlbumMid: albumMid
     };
-    if (id > 0) data.qqSongId = id;
+    if (id > 0) {
+      data.qqSongId = id;
+      data.dislikeRef = String(id);
+    }
     var song = {
       id: mid,
       title: title,
@@ -2583,6 +2586,99 @@ module.exports.activate = function (host) {
     return result;
   }
 
+  // ---------- 不喜欢（账号黑名单 music.feedback.FeedbackBlack） ----------
+
+  var DISLIKE_MODULE = 'music.feedback.FeedbackBlack';
+
+  function checkDislikeRetcode(data, what) {
+    if (!data || typeof data !== 'object') {
+      throw host.sources.error('parse', 'QQ 音乐' + what + '返回格式异常');
+    }
+    var code = intOrNull(data.Retcode);
+    if (code == null) {
+      throw host.sources.error('parse', 'QQ 音乐' + what + '没有返回结果码');
+    }
+    if (code !== 0) {
+      if (code === 1000 || code === 104400 || code === 104401) throw authRequired(code, 0);
+      throw host.sources.error('mutation', 'QQ 音乐' + what + '失败（错误码 ' + code + '）');
+    }
+  }
+
+  async function callDislike(method, param, session, what) {
+    try {
+      return await callMusicu(DISLIKE_MODULE, method, param, session.credential);
+    } catch (e) {
+      if (isCredentialRejected(e)) throw authRequired(e.qqCode, e.qqGlobal);
+      throw e;
+    }
+  }
+
+  function dislikeEntryName(rawName) {
+    var text = asText(rawName);
+    var cut = text.indexOf(' - ');
+    if (cut > 0) {
+      return { artist: text.substring(0, cut).trim(), title: text.substring(cut + 3).trim() };
+    }
+    return { artist: '', title: text };
+  }
+
+  async function getDislikes() {
+    var session = await requireSession();
+    var out = [];
+    var seen = {};
+    var cursor = '';
+    for (var page = 1; page <= 100; page++) {
+      var param = { Cmd: 3, Page: page };
+      if (cursor) param.SongLastid = cursor;
+      var data = await callDislike('GetDislikeList', param, session, '不喜欢列表');
+      checkDislikeRetcode(data, '不喜欢列表');
+      var rows = Array.isArray(data.Songs) ? data.Songs : [];
+      if (!rows.length) break;
+      var lastId = '';
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i] && typeof rows[i] === 'object' ? rows[i] : {};
+        var id = asText(row.ID);
+        if (id) lastId = id;
+        var key = id.toLowerCase();
+        if (!key || seen[key]) continue;
+        seen[key] = true;
+        var parsed = dislikeEntryName(row.Name);
+        var atSec = asInt(row.Time);
+        out.push({
+          ref: key,
+          title: parsed.title,
+          artist: parsed.artist,
+          at: atSec > 0 ? atSec * 1000 : 0,
+          m: '',
+          synced: true
+        });
+      }
+      if (!lastId || lastId === cursor) break;
+      cursor = lastId;
+    }
+    return out;
+  }
+
+  async function editDislikes(add, items) {
+    var session = await requireSession();
+    var list = Array.isArray(items) ? items : [];
+    var songs = [];
+    var seen = {};
+    for (var i = 0; i < list.length; i++) {
+      var item = list[i] && typeof list[i] === 'object' ? list[i] : {};
+      var id = asText(item.hash);
+      if (!/^[1-9]\d{0,39}$/.test(id)) continue;
+      if (seen[id]) continue;
+      seen[id] = true;
+      songs.push({ ID: id, Name: asText(item.name), IdType: 1 });
+    }
+    if (!songs.length) throw new Error('缺少 QQ 音乐数字歌曲 ID，无法同步到账号');
+    var what = add ? '添加不喜欢' : '取消不喜欢';
+    var data = await callDislike(add ? 'AddDislike' : 'CancelDislike', { Songs: songs }, session, what);
+    checkDislikeRetcode(data, what);
+    return true;
+  }
+
   async function likeSong(song, liked) {
     var session = await requireSession();
     var want = liked === true;
@@ -2726,7 +2822,10 @@ module.exports.activate = function (host) {
       qqSinger: singers.join('、'),
       qqAlbumMid: albumMid
     };
-    if (asInt(raw.songid) > 0) data.qqSongId = asInt(raw.songid);
+    if (asInt(raw.songid) > 0) {
+      data.qqSongId = asInt(raw.songid);
+      data.dislikeRef = String(asInt(raw.songid));
+    }
     var song = {
       id: mid,
       title: title,
@@ -2952,6 +3051,8 @@ module.exports.activate = function (host) {
       },
       'mutations@1': {
         likeSong: likeSong,
+        getDislikes: getDislikes,
+        editDislikes: editDislikes,
         addSongToPlaylist: addSongToPlaylist,
         removeSongFromPlaylist: removeSongFromPlaylist,
         createPlaylist: createPlaylist,

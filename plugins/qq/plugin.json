@@ -2,11 +2,11 @@
   "plugin": 1,
   "id": "kesong-qq",
   "name": "QQ 音乐",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "host": ">=1.0.3 <2.0.0",
   "main": "index.js",
   "author": "可颂",
-  "description": "可颂官方 QQ 音乐插件：搜索、vkey 取流、歌词与 QQ 音乐账号（微信扫码 / 手机 QQ 扫码 / QQ 音乐 App 扫码 / 手机号验证码登录、歌单、喜欢、每日推荐、猜你喜欢（听歌模式与音乐风格）、会员与云端写入）。",
+  "description": "可颂官方 QQ 音乐插件：搜索、vkey 取流、歌词与 QQ 音乐账号（微信扫码 / 手机 QQ 扫码 / QQ 音乐 App 扫码 / 手机号验证码登录、歌单、喜欢、每日推荐、猜你喜欢（听歌模式与音乐风格）、会员、不喜欢同步与云端写入）。",
   "homepage": "https://github.com/YDGG123/kesong",
   "permissions": [
     "net",

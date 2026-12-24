@@ -172,6 +172,8 @@ function makeHarness(options = {}) {
       Ext: { scene_sub_title: '晚上好呀' },
     },
     recommendErrorCode: null,
+    dislikePages: [],
+    dislikeWrite: { Retcode: 0 },
   };
 
   const host = {
@@ -213,6 +215,20 @@ function makeHarness(options = {}) {
             ? replies.guessBatches.shift()
             : { tracks: [] };
           return response(200, { code: 0, req_0: { code: 0, data: payload } });
+        }
+        if (req.module === 'music.feedback.FeedbackBlack' && req.method === 'GetDislikeList') {
+          const page = replies.dislikePages.length
+            ? replies.dislikePages.shift()
+            : { Retcode: 0, Songs: [] };
+          return response(200, { code: 0, req_0: { code: 0, data: page } });
+        }
+        if (req.module === 'music.feedback.FeedbackBlack' &&
+            (req.method === 'AddDislike' || req.method === 'CancelDislike')) {
+          const data = replies.dislikeWrite instanceof Error
+            ? null
+            : replies.dislikeWrite;
+          if (replies.dislikeWrite instanceof Error) throw replies.dislikeWrite;
+          return response(200, { code: 0, req_0: { code: 0, data } });
         }
         throw new Error('unexpected module: ' + req.module + '/' + req.method);
       },
@@ -311,6 +327,7 @@ function makeHarness(options = {}) {
   moduleObj.exports.activate(host);
   const auth = host.sources.registered.capabilities['auth@1'];
   const recs = host.sources.registered.capabilities['recommendations@1'];
+  const mut = host.sources.registered.capabilities['mutations@1'];
   function pushWsMessage(bytes, opts = {}) {
     const ids = Array.from(wsEvents.connections.keys()).filter((id) => !wsEvents.connections.get(id).closed);
     assert.ok(ids.length > 0, '应有活动的 WebSocket 连接');
@@ -329,7 +346,7 @@ function makeHarness(options = {}) {
     return ids.length ? wsEvents.connections.get(ids[ids.length - 1]) : null;
   }
   return {
-    host, storage, secrets, requests, replies, auth, recs,
+    host, storage, secrets, requests, replies, auth, recs, mut,
     wsEvents, wsConfig, pushWsMessage, activeWsEntry,
   };
 }
@@ -842,4 +859,116 @@ test('推荐接口凭证失效统一转为重新登录错误', async () => {
   await assert.rejects(() => h.recs.getFmTracks('guess', '1000'), /重新登录/);
   await assert.rejects(() => h.recs.getDailySongs(), /重新登录/);
   h.replies.recommendErrorCode = null;
+});
+
+
+test('不喜欢列表：未登录要求登录，按页拉取并解析「歌手 - 歌名」与时间', async () => {
+  const h = makeHarness();
+  assert.equal(typeof h.mut.getDislikes, 'function');
+  assert.equal(typeof h.mut.editDislikes, 'function');
+  await assert.rejects(() => h.mut.getDislikes(), /重新登录/);
+  await h.auth.smsLogin('13800138000', '123456');
+  h.replies.dislikePages = [
+    {
+      Retcode: 0,
+      Songs: [
+        { ID: '106585340', Name: '周杰伦 - 稻香', Img: '', IdType: 1, Time: 1700000000 },
+        { ID: '106585340', Name: '重复条目', IdType: 1, Time: 1 },
+        { ID: '106585341', Name: '只有歌名', IdType: 1, Time: 0 },
+      ],
+    },
+    { Retcode: 0, Songs: [] },
+  ];
+  const list = await h.mut.getDislikes();
+  assert.deepEqual(list.map((e) => [e.ref, e.title, e.artist, e.at, e.synced]), [
+    ['106585340', '稻香', '周杰伦', 1700000000000, true],
+    ['106585341', '只有歌名', '', 0, true],
+  ]);
+  const calls = h.requests.filter((r) => r.body.req_0.method === 'GetDislikeList');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].body.req_0.module, 'music.feedback.FeedbackBlack');
+  assert.deepEqual(calls[0].body.req_0.param, { Cmd: 3, Page: 1 });
+  assert.deepEqual(calls[1].body.req_0.param, { Cmd: 3, Page: 2, SongLastid: '106585341' });
+  assert.match(calls[0].options.headers.Cookie, /uin=10001/);
+  assert.equal(calls[0].body.comm.qq, '10001');
+});
+
+test('不喜欢列表：服务端报错、缺少 Retcode 与游标不前进时明确失败或收尾', async () => {
+  const h = makeHarness();
+  await h.auth.smsLogin('13800138000', '123456');
+  h.replies.dislikePages = [{ Retcode: 1000 }];
+  await assert.rejects(() => h.mut.getDislikes(), /重新登录/);
+  h.replies.dislikePages = [{ Retcode: -1 }];
+  await assert.rejects(() => h.mut.getDislikes(), /不喜欢列表失败（错误码 -1）/);
+  h.replies.dislikePages = [{ Songs: [] }];
+  await assert.rejects(() => h.mut.getDislikes(), /没有返回结果码/);
+  // 游标不前进（服务端重复返回同一页）时立即结束，不死循环。
+  h.replies.dislikePages = [
+    { Retcode: 0, Songs: [{ ID: '9', Name: 'A - B', Time: 1 }] },
+    { Retcode: 0, Songs: [{ ID: '9', Name: 'A - B', Time: 1 }] },
+  ];
+  const list = await h.mut.getDislikes();
+  assert.equal(list.length, 1);
+});
+
+test('不喜欢写入：AddDislike / CancelDislike 只写数字歌曲 ID 与展示名，并校验 Retcode', async () => {
+  const h = makeHarness();
+  await assert.rejects(
+    () => h.mut.editDislikes(true, [{ hash: '106585340', name: '周杰伦 - 稻香' }]),
+    /重新登录/,
+  );
+  await h.auth.smsLogin('13800138000', '123456');
+  await h.mut.editDislikes(true, [
+    { hash: '106585340', name: '周杰伦 - 稻香' },
+    { hash: '106585340', name: '重复' },
+    { hash: 'not-a-number', name: '中歌名' },
+    { hash: '', name: '无 id' },
+  ]);
+  const add = h.requests.filter((r) => r.body.req_0.method === 'AddDislike');
+  assert.equal(add.length, 1);
+  assert.equal(add[0].body.req_0.module, 'music.feedback.FeedbackBlack');
+  assert.deepEqual(add[0].body.req_0.param, {
+    Songs: [{ ID: '106585340', Name: '周杰伦 - 稻香', IdType: 1 }],
+  });
+  assert.equal(add[0].body.comm.qq, '10001');
+
+  await h.mut.editDislikes(false, [{ hash: '106585341', name: '晴天' }]);
+  const cancel = h.requests.filter((r) => r.body.req_0.method === 'CancelDislike');
+  assert.equal(cancel.length, 1);
+  assert.deepEqual(cancel[0].body.req_0.param, {
+    Songs: [{ ID: '106585341', Name: '晴天', IdType: 1 }],
+  });
+
+  await assert.rejects(() => h.mut.editDislikes(true, []), /缺少 QQ 音乐数字歌曲 ID/);
+  await assert.rejects(
+    () => h.mut.editDislikes(true, [{ hash: 'abc', name: 'x' }]),
+    /缺少 QQ 音乐数字歌曲 ID/,
+  );
+
+  h.replies.dislikeWrite = { Retcode: 1000 };
+  await assert.rejects(
+    () => h.mut.editDislikes(true, [{ hash: '106585342', name: 'A - B' }]),
+    /重新登录/,
+  );
+  h.replies.dislikeWrite = { Retcode: 500 };
+  await assert.rejects(
+    () => h.mut.editDislikes(true, [{ hash: '106585342', name: 'A - B' }]),
+    /添加不喜欢失败（错误码 500）/,
+  );
+  h.replies.dislikeWrite = {};
+  await assert.rejects(
+    () => h.mut.editDislikes(false, [{ hash: '106585342', name: 'A - B' }]),
+    /没有返回结果码/,
+  );
+});
+
+test('歌曲 DTO 带 dislikeRef：播放/DTO 数据里保留官方数字歌曲 ID', async () => {
+  const h = makeHarness();
+  await h.auth.smsLogin('13800138000', '123456');
+  h.replies.guessBatches = [{
+    tracks: [sampleTrack('qqmidA', '稻香', { id: 106585340 })],
+  }];
+  const page = await h.recs.getFmTracks('guess');
+  assert.equal(page.items[0].data.qqSongId, 106585340);
+  assert.equal(page.items[0].data.dislikeRef, '106585340');
 });
