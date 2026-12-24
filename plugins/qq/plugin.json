@@ -2,7 +2,7 @@
   "plugin": 1,
   "id": "kesong-qq",
   "name": "QQ 音乐",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "host": ">=1.0.3 <2.0.0",
   "main": "index.js",
   "author": "可颂",

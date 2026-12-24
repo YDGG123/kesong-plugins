@@ -4,7 +4,7 @@
 
 本文档用于公开说明可颂音乐中 **QQ 音乐账号登录、每日推荐与私人电台**能力的参考来源、参考范围与许可证信息，适用于：
 
-- 官方插件 `kesong-qq`（`plugins/qq/index.js`）中的微信扫码、手机 QQ 扫码、QQ 音乐 App 扫码、手机号验证码登录，以及每日推荐、猜你喜欢（听歌模式、音乐风格与场景）、不喜欢同步实现（`kesong-qq` 1.4.1）；
+- 官方插件 `kesong-qq`（`plugins/qq/index.js`）中的微信扫码、手机 QQ 扫码、QQ 音乐 App 扫码、手机号验证码登录，以及每日推荐、猜你喜欢（听歌模式、音乐风格与场景）、不喜欢同步实现（`kesong-qq` 1.4.2）；
 - 可颂音乐宿主（App）中的通用短信登录弹层、应用内隔离网页弹层、腾讯安全验证页入口（`lib/features/plugins/auth/plugin_auth_models.dart`、`plugin_account_manager.dart`、`ui/plugin_login_sheet.dart`），以及 QQ 音乐 App 扫码使用的通用 WebSocket 桥（`lib/features/plugins/capabilities/plugin_websocket.dart`、`host_bridge.dart`、`runtime/plugin_js_glue.dart`）。
 
 相关实现均为独立编写的 Dart / JavaScript 代码；下方开源项目用于确认公开协议流程、接口参数、返回结构与错误码语义，**没有直接复制或翻译其源码文件**。仅包含对第三方公开协议事实与错误码含义的参考。若后续需要直接复用其中代码，应同时遵守对应项目的许可证（尤其是 GPL-3.0 的署名与相同方式共享要求）。
@@ -41,8 +41,10 @@
 | --- | --- | --- | --- |
 | `yakult-green-tea/qq-music-api` | <https://github.com/yakult-green-tea/qq-music-api> | MIT | 账号黑名单 `music.feedback.FeedbackBlack`：`GetDislikeList`（`Cmd: 3`、`Page`、`SongLastid` 游标，返回 `Songs[{ID, Name, Img, IdType, Time}]`）、`AddDislike` / `CancelDislike`（`Songs:[{ID, Name, IdType}]`）与 `data.Retcode` 结果码；参考 `src/services/recommend/blacklistReads.ts`、`blacklistWrites.ts` 及对应类型定义 |
 | `L-1124/QQMusicApi` | <https://github.com/l-1124/QQMusicApi> | GPL-3.0 | `music.feedback.FeedbackBlack` 各方法参数与返回字段命名、大小写敏感性、分页游标传字符串 `ID`、凭证失效码语义；参考 `qqmusic_api/modules/user.py` 与 `qqmusic_api/models/user.py` |
+| `huxint/lyren` | <https://github.com/huxint/lyren> | MIT | 账号偏好类接口走签名路 `POST musics.fcg?sign=<zzc>`、账号 app 档案 `comm`（`ct=20`、`cv=1770`、`tmeAppID=qqmusic`、`uin` 为数字账号 id、`g_tk=hash33(musickey, 5381)`，微信凭证追加 `tmeLoginType=1`）、`zzc` 签名由 SHA-1 固定下标与固定异或表拼装并过滤 `=`/`/`/`+`；参考 `src/qq/client.cpp`、`src/qq/crypto.cpp`、`src/qq/qq.cpp` |
+| `LeeDespo/QQMusicApi_HelperNext` | <https://github.com/LeeDespo/QQMusicApi_HelperNext> | GPL-3.0 | 签名路需按实际发送的请求体字节计算 `zzc` 签名、签名与业务参数契约一致；不喜欢家族读写的签名路与信封 `req_0` 结构、业务结果码位于 `data.Retcode`；参考 `src/port/signed.rs`、`src/upstream.rs`、`docs/parsing.md` 第 15 节 |
 
-上述两项同样只作公开协议事实与参数结构参考，插件内 `getDislikes` / `editDislikes` 为独立编写的 JavaScript 实现。
+上述项目同样只作公开协议事实与参数结构参考，插件内 `getDislikes` / `editDislikes` 与 `zzc` 签名计算为独立编写的 JavaScript 实现。
 
 ### 5. 平台公开文档
 
@@ -51,8 +53,8 @@
 
 ## 我们的实现范围
 
-- 插件侧（`kesong-qq` 1.4.1）：
-  - 推荐能力注册 `recommendations@1`：`getDailySongs()` 调用每日推荐接口返回当天歌曲；`getRecommendationEntries()` 只返回「猜你喜欢」（`guess`，`personal: true`）一个入口，不再暴露雷达刷歌；`getFmChannels()` 复用该入口作为可直达频道；`getFmOptions(channelId)` 调用 `GetRadioSceneConfigs` 解析「听歌模式」（探索 / 默认 / 熟悉）与「音乐风格与场景」两组可选项，返回 `{groups, selectedId, subtitle}`，图标统一转 HTTPS 并过滤无效 `pool_id` / 空名称，优先按 `SelectConfigList` 选中，否则默认选中名称含「默认」或 `1000` 的模式；`getFmTracks(channelId, optionId)` 未传选项时按默认 `get_radio_track` 取一批，传入合法 `optionId` 时以 `ext.scene_id=<poolId 字符串>` 取对应池子（数字类型或非 `poolId` 的配置 Id 不生效，非法选项直接报错），按 520ms 节流且返回 `hasMore: true` 的无限流；`reportFmFeedback(song, report)` 沿用 `feedback.optionId` 领下一批，重复的 `play` / `garbage` 反馈只用于续批；账号黑名单「不喜欢」同步单独经 `mutations@1.getDislikes` / `editDislikes` 接入 `music.feedback.FeedbackBlack`：`getDislikes` 按 `Cmd: 3` + `SongLastid` 游标分页拉取并解析「歌手 - 歌名」与时间，`editDislikes(add, items)` 校验数字歌曲 ID 后调用 `AddDislike` / `CancelDislike`（`{Songs:[{ID, Name, IdType:1}]}`），`Retcode` 缺失/非 0 或凭证失效均抛出可读错误；歌曲 DTO 的 `data.dislikeRef` 写入官方数字歌曲 ID；推荐接口返回凭证失效（`1000` / `104400` / `104401`）时转为 `authRequired`；「我的音乐偏好」滑条暂未接入；
+- 插件侧（`kesong-qq` 1.4.2）：
+  - 推荐能力注册 `recommendations@1`：`getDailySongs()` 调用每日推荐接口返回当天歌曲；`getRecommendationEntries()` 只返回「猜你喜欢」（`guess`，`personal: true`）一个入口，不再暴露雷达刷歌；`getFmChannels()` 复用该入口作为可直达频道；`getFmOptions(channelId)` 调用 `GetRadioSceneConfigs` 解析「听歌模式」（探索 / 默认 / 熟悉）与「音乐风格与场景」两组可选项，返回 `{groups, selectedId, subtitle}`，图标统一转 HTTPS 并过滤无效 `pool_id` / 空名称，优先按 `SelectConfigList` 选中，否则默认选中名称含「默认」或 `1000` 的模式；`getFmTracks(channelId, optionId)` 未传选项时按默认 `get_radio_track` 取一批，传入合法 `optionId` 时以 `ext.scene_id=<poolId 字符串>` 取对应池子（数字类型或非 `poolId` 的配置 Id 不生效，非法选项直接报错），按 520ms 节流且返回 `hasMore: true` 的无限流；`reportFmFeedback(song, report)` 沿用 `feedback.optionId` 领下一批，重复的 `play` / `garbage` 反馈只用于续批；账号黑名单「不喜欢」同步单独经 `mutations@1.getDislikes` / `editDislikes` 接入 `music.feedback.FeedbackBlack`：三个方法统一走签名路 `musics.fcg?sign=<zzc>`（账号 app 档案 `comm`，`zzc` 对实际发送的请求体字节计算，长账号 id 以原始 JSON 整数写入），`getDislikes` 按 `Cmd: 3` + `SongLastid` 游标分页拉取并解析「歌手 - 歌名」与时间，`editDislikes(add, items)` 校验数字歌曲 ID 后调用 `AddDislike` / `CancelDislike`（`{Songs:[{ID, Name, IdType:1}]}`），`Retcode` 缺失/非 0 或凭证失效均抛出可读错误；歌曲 DTO 的 `data.dislikeRef` 写入官方数字歌曲 ID；推荐接口返回凭证失效（`1000` / `104400` / `104401`）时转为 `authRequired`；「我的音乐偏好」滑条暂未接入；
   - `getLoginMethods` 暴露 `微信扫码`、`手机 QQ 扫码`、`QQ 音乐 App 扫码`、`手机号验证码` 四种方式；
   - `sendSmsCode(phone)` 调用 `SendPhoneAuthCode`，处理成功、`20276` 安全验证地址、频率限制与参数错误；
   - `smsLogin(phone, code)` 调用 `Login`，校验内层业务码，归一化凭证并复用现有的会话刷新与账号资料 / 会员读取逻辑；
@@ -64,7 +66,7 @@
   - `PluginLoginSheet` 在 `sendSmsCode` 返回需要安全验证时自动弹出宿主应用内紧凑隔离网页卡片（`pluginWebSessionProvider` 的 `captchaMode`：iOS 临时 `WKWebsiteDataStore.nonPersistent()` / Android 独立 WebView，不拉系统浏览器，也无手动「已完成」按钮）；原生只读观察验证页顶层跳转到腾讯域名或出现可见的「验证成功 / 验证通过」等状态文案，并接收页面 `window.close()` 完成信号后自动关闭，随后自动重发一次短信验证码；用户取消、超时或打不开时保留「去安全验证」手动入口，仍只加载插件层校验过的腾讯官方 HTTPS `securityURL`，不自动绕过验证；
   - 宿主新增通用 `host.net.websocket.open/send/receive/close` 能力（`lib/features/plugins/capabilities/plugin_websocket.dart` 与 `host_bridge.dart`）：只允许 `wss://` 443 端口且域名必须在插件清单 `hosts` 白名单内，复用 `net` 权限；限制请求头数量与总字节、禁止保留头与 CR/LF；同时最多 8 条连接、同一连接不允许并发 `receive`，插件停用/卸载/重载或启动失败时 `HostBridge.dispose()` 会关闭全部连接；底层用 `HttpClient` 手动完成 HTTP Upgrade 握手以保留精确请求头，再交给 `WebSocket.fromUpgradedSocket`。
 - 测试：
-  - 插件：`tests/qq-login.test.js`（Node 内置测试运行器，覆盖发码、验证码登录、安全验证、错误码、`loginType` 推断、边界输入，QQ 音乐 App 扫码的二维码创建、MQTT 重定向与订阅、二进制分包、扫码/成功/取消/过期/失败/凭据缺失事件、取消关闭连接、连接重试、重定向上限、非法重定向、订阅拒绝、旧宿主降级与保活 `PINGREQ`，以及不喜欢列表分页/重复条目/游标不前进收尾/结果码报错与不喜欢写入参数校验）；
+  - 插件：`tests/qq-login.test.js`（Node 内置测试运行器，覆盖发码、验证码登录、安全验证、错误码、`loginType` 推断、边界输入，QQ 音乐 App 扫码的二维码创建、MQTT 重定向与订阅、二进制分包、扫码/成功/取消/过期/失败/凭据缺失事件、取消关闭连接、连接重试、重定向上限、非法重定向、订阅拒绝、旧宿主降级与保活 `PINGREQ`，以及不喜欢列表分页/重复条目/游标不前进收尾/结果码报错、签名路请求地址与 `zzc` 签名逐字节校验、`uin` 原始数字与 `tmeLoginType` 处理、信封层错误码与登录失效区分及不喜欢写入参数校验）；
   - 宿主：`test/plugin_auth_test.dart`、`test/plugin_login_ui_test.dart`（安全验证地址校验、验证入口、打开失败提示与验证后重试）、`test/plugin_websocket_test.dart`（WSS/端口/白名单/权限校验、请求头透传、文本与二进制收发、超时、关闭事件、`dispose` 与 8 条连接上限）；
   - 推荐能力：插件 `tests/qq-login.test.js`（共 21 项）覆盖入口声明、每日推荐解析 / 未登录 / 参数 / Cookie、猜你喜欢目录解析与去重 / 默认选中 / 空目录报错、选项校验与 `ext.scene_id` 取歌、选项反馈续批、凭证失效 `1000` 转登录；宿主 `test/plugin_cloud_test.dart`（`getRecommendationEntries`、`getFmOptions` 目录解析 / https 归一化 / 去重 / 默认选中 / 坏数据过滤、`getFmTracks` 选项透传与反馈 JSON `optionId`）、`test/app_flow_test.dart`（QQ 发现页单入口「猜你喜欢」替换私人 FM、点风格直接按选项开播、切回酷狗恢复）、`test/fm_plugin_mode_test.dart`（先展示目录不自动开播、点选开播、重复点不重开、反馈沿用选项、播放中换玩法重开、目录失败降级默认开播与重试、旧插件直接开播、来源透传、切账号停止与频道偏好隔离、未登录文案）。
 

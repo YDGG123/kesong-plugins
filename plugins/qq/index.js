@@ -14,6 +14,7 @@ module.exports.activate = function (host) {
   var SEARCH = 'https://c.y.qq.com/soso/fcgi-bin/search_cp';
   var VKEY = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
   var MUSICU = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
+  var MUSICS = 'https://u.y.qq.com/cgi-bin/musics.fcg';
   var LYRIC = 'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg';
   var QIMEI_URL = 'https://api.tencentmusic.com/tme/trpc/proxy';
   var QIMEI_SECRET = 'ZdJqM15EeO2zWc08';
@@ -525,6 +526,107 @@ module.exports.activate = function (host) {
       comm.tmeLoginType = intOrNull(credential.loginType) || 1;
     }
     return extend(comm, overrides || {});
+  }
+
+  // ---------- 签名路（musics.fcg?sign=zzc） ----------
+  // 账号偏好类接口（如 music.feedback.FeedbackBlack 不喜欢家族）走签名路：请求体与 musicu.fcg 相同，
+  // 但必须用账号 app 档案（ct=20/cv=1770/uin/g_tk）并把 zzc 签名挂到 URL 上；
+  // 服务端按收到的原始字节校验签名，所以请求体只序列化一次，签名与发送共用同一串文本。
+  var ZZC_HEAD_INDEXES = [23, 14, 6, 36, 16, 7, 19];
+  var ZZC_TAIL_INDEXES = [16, 1, 32, 12, 19, 27, 8, 5];
+  var ZZC_MASK = [89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179];
+  var ZZC_UIN_SLOT = '"__KESONG_RAW_UIN__"';
+
+  async function zzcSign(bodyText) {
+    // 统一走 {hex} 传字节，避免 JS 数组跨宿主桥时的类型差异。
+    var bodyHex = await host.codec.hex.encode(await host.codec.utf8.encode(bodyText));
+    var hex = String(await host.crypto.sha1({ hex: bodyHex }, 'hex')).toUpperCase();
+    var part1 = '';
+    var part2 = '';
+    for (var i = 0; i < ZZC_HEAD_INDEXES.length; i++) part1 += hex.charAt(ZZC_HEAD_INDEXES[i]);
+    for (var j = 0; j < ZZC_TAIL_INDEXES.length; j++) part2 += hex.charAt(ZZC_TAIL_INDEXES[j]);
+    var mixedHex = '';
+    for (var k = 0; k < ZZC_MASK.length; k++) {
+      var mixedByte = parseInt(hex.substr(k * 2, 2), 16) ^ ZZC_MASK[k];
+      mixedHex += (mixedByte < 16 ? '0' : '') + mixedByte.toString(16);
+    }
+    var b64 = String(await host.codec.base64.encode({ hex: mixedHex }));
+    var kept = '';
+    for (var n = 0; n < b64.length; n++) {
+      var ch = b64.charAt(n);
+      if (ch !== '=' && ch !== '/' && ch !== '+') kept += ch;
+    }
+    return ('zzc' + part1 + kept + part2).toLowerCase();
+  }
+
+  function buildSignedAppComm(credential) {
+    var key = asText(credential && credential.musickey);
+    var comm = { ct: 20, cv: 1770, tmeAppID: 'qqmusic' };
+    var uid = userIdOf(credential);
+    if (/^[1-9]\d{0,19}$/.test(uid)) {
+      // uin 必须是 JSON 整数字面量：长 id 直接拼原始数字，不能变成字符串或丢精度。
+      comm.uin = '__KESONG_RAW_UIN__';
+    }
+    comm.g_tk = hash33(key, 5381);
+    if (intOrNull(credential && credential.loginType) === 1 || /^W_X/.test(key)) {
+      comm.tmeLoginType = 1;
+    }
+    return { comm: comm, rawUin: uid };
+  }
+
+  async function callFeedbackSigned(method, param, credential, timeout) {
+    var built = buildSignedAppComm(credential);
+    var envelope = {
+      comm: built.comm,
+      req_0: { module: DISLIKE_MODULE, method: method, param: param || {} }
+    };
+    var body = JSON.stringify(envelope);
+    if (built.comm.uin === '__KESONG_RAW_UIN__') {
+      body = body.replace(ZZC_UIN_SLOT, built.rawUin);
+    }
+    var sign = await zzcSign(body);
+    var headers = {
+      'User-Agent': UA_BROWSER,
+      'Content-Type': 'application/json',
+      'Referer': 'https://y.qq.com/',
+      'Origin': 'https://y.qq.com',
+      'Cookie': credentialCookieHeader(credential)
+    };
+    var url = MUSICS + '?_=' + Date.now() + '&sign=' + encodeURIComponent(sign);
+    var res;
+    try {
+      res = await host.net.fetch(url, {
+        method: 'POST', headers: headers, body: body, timeout: timeout || 18000, cookies: false
+      });
+    } catch (e) {
+      throw new Error('QQ 音乐接口请求失败：' + (e && e.message ? e.message : String(e)));
+    }
+    if (!res.ok) throw new Error('QQ 音乐接口失败（HTTP ' + res.status + '）');
+    var text = await res.text();
+    var json = null;
+    try { json = JSON.parse(text); } catch (e) { json = null; }
+    if (!json || typeof json !== 'object') throw new Error('QQ 音乐接口返回格式异常');
+    var globalCode = intOrNull(json.code);
+    var item = json.req_0 && typeof json.req_0 === 'object' ? json.req_0 : null;
+    var code = item ? intOrNull(item.code) : null;
+    if (globalCode !== 0 || !item) {
+      var topErr = qqError('QQ 音乐接口返回失败（' + (code != null ? code : (globalCode != null ? globalCode : '未知')) + '）',
+        code != null ? code : globalCode, globalCode);
+      if (isCredentialRejected(topErr)) throw authRequired(topErr.qqCode, topErr.qqGlobal);
+      throw topErr;
+    }
+    var data = item.data;
+    if (!data || typeof data !== 'object') {
+      var emptyErr = qqError('QQ 音乐接口返回失败（' + (code != null ? code : '未知') + '）', code, globalCode);
+      if (isCredentialRejected(emptyErr)) throw authRequired(emptyErr.qqCode, emptyErr.qqGlobal);
+      throw emptyErr;
+    }
+    if (code != null && code !== 0 && intOrNull(data.Retcode) == null) {
+      var innerErr = qqError('QQ 音乐接口返回失败（' + code + '）', code, globalCode);
+      if (isCredentialRejected(innerErr)) throw authRequired(innerErr.qqCode, innerErr.qqGlobal);
+      throw innerErr;
+    }
+    return data;
   }
 
   async function callMusicuEnvelope(moduleName, method, param, credential, overrides, timeout) {
@@ -2606,7 +2708,7 @@ module.exports.activate = function (host) {
 
   async function callDislike(method, param, session, what) {
     try {
-      return await callMusicu(DISLIKE_MODULE, method, param, session.credential);
+      return await callFeedbackSigned(method, param, session.credential);
     } catch (e) {
       if (isCredentialRejected(e)) throw authRequired(e.qqCode, e.qqGlobal);
       throw e;

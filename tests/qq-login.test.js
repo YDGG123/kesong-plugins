@@ -174,14 +174,19 @@ function makeHarness(options = {}) {
     recommendErrorCode: null,
     dislikePages: [],
     dislikeWrite: { Retcode: 0 },
+    dislikeEnvelopeError: null,
   };
 
   const host = {
     net: {
       fetch: async (url, options = {}) => {
-        const body = options.json || null;
-        requests.push({ url, options, body });
-        if (!String(url).includes('musicu.fcg')) {
+        const rawBody = typeof options.body === 'string' ? options.body : null;
+        const body = options.json || (rawBody != null ? JSON.parse(rawBody) : null);
+        requests.push({ url, options, body, rawBody });
+        const urlText = String(url);
+        const isSignedFeedback = urlText.includes('musics.fcg?') && body &&
+          body.req_0 && body.req_0.module === 'music.feedback.FeedbackBlack';
+        if (!urlText.includes('musicu.fcg') && !isSignedFeedback) {
           throw new Error('unexpected network request: ' + url);
         }
         const req = body && body.req_0 ? body.req_0 : {};
@@ -215,6 +220,15 @@ function makeHarness(options = {}) {
             ? replies.guessBatches.shift()
             : { tracks: [] };
           return response(200, { code: 0, req_0: { code: 0, data: payload } });
+        }
+        if (req.module === 'music.feedback.FeedbackBlack' && urlText.includes('musics.fcg?')) {
+          assert.equal(typeof rawBody, 'string', '签名路必须以原始字符串发送请求体');
+          const querySign = new URL(url).searchParams.get('sign');
+          assert.equal(querySign, expectedZzcSign(rawBody), 'zzc 签名必须覆盖实际发送的字节');
+        }
+        if (req.module === 'music.feedback.FeedbackBlack' && replies.dislikeEnvelopeError) {
+          const err = replies.dislikeEnvelopeError;
+          return response(200, { code: err.code, req_0: err.hasItem ? { code: err.code, data: {} } : undefined });
         }
         if (req.module === 'music.feedback.FeedbackBlack' && req.method === 'GetDislikeList') {
           const page = replies.dislikePages.length
@@ -299,8 +313,29 @@ function makeHarness(options = {}) {
     },
     codec: {
       base64: {
-        encode: async (bytes) => Buffer.from(bytes).toString('base64'),
+        encode: async (bytes) => {
+          if (bytes && bytes.hex) return Buffer.from(String(bytes.hex), 'hex').toString('base64');
+          return Buffer.from(bytes).toString('base64');
+        },
         decode: async (text) => new Uint8Array(Buffer.from(String(text), 'base64')),
+      },
+      utf8: {
+        encode: async (text) => new Uint8Array(Buffer.from(String(text), 'utf8')),
+      },
+      hex: {
+        encode: async (bytes) => {
+          const buf = Buffer.from(bytes);
+          return buf.toString('hex');
+        },
+      },
+    },
+    crypto: {
+      sha1: async (data, output) => {
+        assert.equal(output || 'hex', 'hex');
+        const buf = Buffer.isBuffer(data) ? data
+          : data && data.hex ? Buffer.from(String(data.hex), 'hex')
+            : Buffer.from(data);
+        return require('crypto').createHash('sha1').update(buf).digest('hex');
       },
     },
     storage: {
@@ -349,6 +384,35 @@ function makeHarness(options = {}) {
     host, storage, secrets, requests, replies, auth, recs, mut,
     wsEvents, wsConfig, pushWsMessage, activeWsEntry,
   };
+}
+
+
+function expectedZzcSign(bodyText) {
+  const digest = require('crypto').createHash('sha1').update(Buffer.from(bodyText, 'utf8')).digest();
+  const hex = digest.toString('hex').toUpperCase();
+  const head = [23, 14, 6, 36, 16, 7, 19];
+  const tail = [16, 1, 32, 12, 19, 27, 8, 5];
+  const mask = [89, 39, 179, 150, 218, 82, 58, 252, 177, 52, 186, 123, 120, 64, 242, 133, 143, 161, 121, 179];
+  let out = 'zzc';
+  for (const i of head) out += hex[i];
+  const mixed = Buffer.from(Array.from({ length: 20 }, (_, i) => digest[i] ^ mask[i]));
+  for (const ch of mixed.toString('base64')) {
+    if (ch !== '=' && ch !== '/' && ch !== '+') out += ch;
+  }
+  for (const i of tail) out += hex[i];
+  return out.toLowerCase();
+}
+
+function expectedHash33(value, initial) {
+  let result = initial || 0;
+  const text = String(value || '');
+  for (let i = 0; i < text.length; i++) result += (result << 5) + text.charCodeAt(i);
+  return result & 0x7fffffff;
+}
+
+function signedFeedbackCalls(h) {
+  return h.requests.filter((r) => String(r.url).includes('musics.fcg?') &&
+    r.body && r.body.req_0 && r.body.req_0.module === 'music.feedback.FeedbackBlack');
 }
 
 test('登录方式包含微信扫码、手机 QQ 扫码、QQ 音乐 App 扫码与手机号验证码', () => {
@@ -886,11 +950,27 @@ test('不喜欢列表：未登录要求登录，按页拉取并解析「歌手 -
   ]);
   const calls = h.requests.filter((r) => r.body.req_0.method === 'GetDislikeList');
   assert.equal(calls.length, 2);
+  assert.equal(signedFeedbackCalls(h).length, 2, '不喜欢协议必须走签名路 musics.fcg?sign=');
+  for (const call of calls) {
+    assert.match(String(call.url), /musics\.fcg\?_=\d+&sign=zzc[a-z0-9]+$/);
+    assert.equal(call.options.method, 'POST');
+    assert.equal(typeof call.rawBody, 'string');
+    assert.equal(call.options.headers['Content-Type'], 'application/json');
+    assert.match(call.options.headers.Cookie, /uin=10001/);
+    assert.equal(call.body.comm.ct, 20);
+    assert.equal(call.body.comm.cv, 1770);
+    assert.equal(call.body.comm.tmeAppID, 'qqmusic');
+    const cookieKey = /qm_keyst=([^;]+)/.exec(call.options.headers.Cookie)[1];
+    assert.equal(call.body.comm.g_tk, expectedHash33(cookieKey, 5381));
+    assert.equal(call.body.comm.tmeLoginType, 1, 'W_X 微信凭证要带 tmeLoginType=1');
+    assert.match(call.rawBody, /"uin":10001,/);
+    assert.equal(call.rawBody.includes('__KESONG_'), false);
+    const sign = new URL(call.url).searchParams.get('sign');
+    assert.equal(sign, expectedZzcSign(call.rawBody));
+  }
   assert.equal(calls[0].body.req_0.module, 'music.feedback.FeedbackBlack');
   assert.deepEqual(calls[0].body.req_0.param, { Cmd: 3, Page: 1 });
   assert.deepEqual(calls[1].body.req_0.param, { Cmd: 3, Page: 2, SongLastid: '106585341' });
-  assert.match(calls[0].options.headers.Cookie, /uin=10001/);
-  assert.equal(calls[0].body.comm.qq, '10001');
 });
 
 test('不喜欢列表：服务端报错、缺少 Retcode 与游标不前进时明确失败或收尾', async () => {
@@ -930,7 +1010,9 @@ test('不喜欢写入：AddDislike / CancelDislike 只写数字歌曲 ID 与展�
   assert.deepEqual(add[0].body.req_0.param, {
     Songs: [{ ID: '106585340', Name: '周杰伦 - 稻香', IdType: 1 }],
   });
-  assert.equal(add[0].body.comm.qq, '10001');
+  assert.match(String(add[0].url), /musics\.fcg\?_=\d+&sign=zzc[a-z0-9]+$/);
+  assert.equal(new URL(add[0].url).searchParams.get('sign'), expectedZzcSign(add[0].rawBody));
+  assert.equal(add[0].body.comm.ct, 20);
 
   await h.mut.editDislikes(false, [{ hash: '106585341', name: '晴天' }]);
   const cancel = h.requests.filter((r) => r.body.req_0.method === 'CancelDislike');
@@ -960,6 +1042,28 @@ test('不喜欢写入：AddDislike / CancelDislike 只写数字歌曲 ID 与展�
     () => h.mut.editDislikes(false, [{ hash: '106585342', name: 'A - B' }]),
     /没有返回结果码/,
   );
+});
+
+
+test('不喜欢签名路：QQ 凭证不带 tmeLoginType，信封/业务错误与登录失效区分清楚', async () => {
+  const h = makeHarness();
+  h.replies.login.item.data.musickey = 'QQ_MUSIC_KEY';
+  h.replies.login.item.data.loginType = 2;
+  await h.auth.smsLogin('13800138000', '123456');
+  await h.mut.getDislikes();
+  const first = signedFeedbackCalls(h).at(-1);
+  assert.equal(first.body.comm.tmeLoginType, undefined);
+  assert.equal(first.body.comm.g_tk, expectedHash33('QQ_MUSIC_KEY', 5381));
+
+  // 信封层 10006 原样暴露失败码，不能被当成登录失效。
+  h.replies.dislikeEnvelopeError = { code: 10006, hasItem: false };
+  await assert.rejects(() => h.mut.getDislikes(), /接口返回失败（10006）/);
+  h.replies.dislikeEnvelopeError = null;
+
+  // 信封层 1000 映射成重新登录。
+  h.replies.dislikeEnvelopeError = { code: 1000, hasItem: false };
+  await assert.rejects(() => h.mut.getDislikes(), /重新登录/);
+  h.replies.dislikeEnvelopeError = null;
 });
 
 test('歌曲 DTO 带 dislikeRef：播放/DTO 数据里保留官方数字歌曲 ID', async () => {
