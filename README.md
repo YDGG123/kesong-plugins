@@ -35,7 +35,7 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 | `kesong-mitu` | `mitu` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-kugou` | `kugou` | 搜索、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
 
-插件包发布在本仓库 `plugins-v1.0.0` Release，`index.json` 中的下载地址与 SHA-256 对应其中的 `.mplugin` 文件。
+插件包发布在本仓库 `plugins-v*` 各版本 Release，`index.json` 中的下载地址与 SHA-256 对应其中的 `.mplugin` 文件。
 
 每个条目包含 `id`、`version`、`url`、`sha256`，可选 `mirrors`、`updateURL`、`name`、`author`、`description`。`url` / `mirrors` / `updateURL` 均必须是 HTTPS。
 

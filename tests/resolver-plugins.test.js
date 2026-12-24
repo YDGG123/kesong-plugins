@@ -265,8 +265,8 @@ test('布谷：搜索匹配歌手、405 时改用 Range 探测，并拒绝翻唱
 
 test('米兔：组合关键词搜索、把 http 地址升级为 https 并校验解析返回', async () => {
   const plugin = loadPlugin('mitu');
-  assert.equal(plugin.manifest.version, '1.0.2');
-  assert.deepEqual(plugin.capability.qualities, ['standard', 'high']);
+  assert.equal(plugin.manifest.version, '1.0.3');
+  assert.deepEqual(plugin.capability.qualities, ['standard', 'high', 'lossless']);
   plugin.setHandler(async (req) => {
     if (req.url === 'https://www.qqmp3.vip/api/songs.php') {
       assert.equal(req.options.query.keyword, '晴天 周杰伦');
@@ -284,7 +284,7 @@ test('米兔：组合关键词搜索、把 http 地址升级为 https 并校验�
     if (req.url === 'https://www.qqmp3.vip/api/kw.php') {
       assert.equal(req.options.query.rid, '50');
       assert.equal(req.options.query.type, 'json');
-      assert.equal(req.options.query.level, 'exhigh');
+      assert.equal(req.options.query.level, 'lossless');
       return makeResponse({
         code: 200,
         data: { url: 'http://car-er.kuwo.cn/mitu.mp3', lrc: '' },

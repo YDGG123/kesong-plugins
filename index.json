@@ -13,45 +13,36 @@
     },
     {
       "id": "kesong-vkeys",
-      "version": "1.0.1",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-vkeys-1.0.1.mplugin",
-      "sha256": "cd42dde8a5e31efa6834ecb5f5de004236f7fec99e6ec0f402b4f6e991c8314a",
+      "version": "1.0.2",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.7/kesong-vkeys-1.0.2.mplugin",
+      "sha256": "cc125bb49c3839d562c0bc9d950057cdb2660181ff0fa26f42397c6203f99523",
       "name": "vkeys 音源",
       "author": "可颂",
       "description": "QQ 音乐的社区备用音源解析器。"
     },
     {
-      "id": "kesong-haitang",
-      "version": "1.0.1",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-haitang-1.0.1.mplugin",
-      "sha256": "4899fa8378794eefaa490ce6dcc95a9dbacdbbd725103236b68a9478decc0055",
-      "name": "海棠音源",
-      "author": "可颂",
-      "description": "酷我音乐的社区备用音源解析器。"
-    },
-    {
       "id": "kesong-jbsou",
-      "version": "1.0.0",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-jbsou-1.0.0.mplugin",
-      "sha256": "580ab870ce0124dbf1f0c2cfc40a4bee291d164607e82f22f5872fcd102105e8",
+      "version": "1.0.2",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.7/kesong-jbsou-1.0.2.mplugin",
+      "sha256": "88ea3e3086f0c2badab15c4eb7471592f39b58c3d74c08126ac2e4a9e5db666f",
       "name": "煎饼搜补源",
       "author": "可颂",
       "description": "QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源解析器。"
     },
     {
       "id": "kesong-buguyy",
-      "version": "1.0.0",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-buguyy-1.0.0.mplugin",
-      "sha256": "6be5c76f754984dd02c19a3f5ec461e8083803c2d5580dc5af09d219d00150a1",
+      "version": "1.0.2",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.7/kesong-buguyy-1.0.2.mplugin",
+      "sha256": "c1169a722f98fa6c86cf42e127513c292392a73d978b52517a248630d28da2cd",
       "name": "布谷补源",
       "author": "可颂",
       "description": "QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源解析器。"
     },
     {
       "id": "kesong-mitu",
-      "version": "1.0.0",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-mitu-1.0.0.mplugin",
-      "sha256": "176c435e9afeb7243da0ddbb3e45e88d3edb372fdd701fb40b0114053ffae7c8",
+      "version": "1.0.3",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.7/kesong-mitu-1.0.3.mplugin",
+      "sha256": "4417cc4815fe94012a173e1a7e91754353783593d82d03a073fef33a95b0317d",
       "name": "米兔补源",
       "author": "可颂",
       "description": "QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源解析器。"

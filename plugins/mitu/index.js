@@ -222,9 +222,10 @@ module.exports.activate = function (host) {
       bitrate = Math.round((total * 8) / seconds / 1000) * 1000;
       partial = bitrate < 40000;
     }
+    var isFlac = /\.flac(\?|$)/i.test(finalUrl) || type.indexOf('flac') >= 0;
     return {
       url: finalUrl,
-      format: 'mp3',
+      format: isFlac ? 'flac' : 'mp3',
       bitrate: bitrate,
       headers: { 'User-Agent': UA },
       partial: partial
@@ -248,7 +249,7 @@ module.exports.activate = function (host) {
     return body && Array.isArray(body.data) ? body.data : [];
   }
 
-  async function getAudioSource(song) {
+  async function getAudioSource(song, preference) {
     var source = String((song && song.source) || '').trim().toLowerCase();
     if (SUPPORTED.indexOf(source) < 0) {
       throw host.sources.error('invalid', '米兔只支持 QQ、酷狗、酷我、网易云');
@@ -265,8 +266,9 @@ module.exports.activate = function (host) {
       pick = pickBest(title, artist, items);
     }
     if (!pick) throw host.sources.error('no-stream', '米兔没找到匹配的歌曲');
+    var level = preference === 'lossless' ? 'lossless' : 'exhigh';
     var res = await host.net.fetch(PARSE_URL, {
-      query: { rid: pick.rid, type: 'json', level: 'exhigh', lrc: 'true' },
+      query: { rid: pick.rid, type: 'json', level: level, lrc: 'true' },
       headers: {
         'User-Agent': UA,
         'Origin': 'https://www.qqmp3.vip',
@@ -291,7 +293,7 @@ module.exports.activate = function (host) {
     id: SOURCE_ID,
     capabilities: {
       'playback.audio@1': {
-        qualities: ['standard', 'high'],
+        qualities: ['standard', 'high', 'lossless'],
         foreignSongs: true,
         foreignSources: ['qq', 'netease', 'kugou', 'kuwo'],
         timeoutMs: 45000,
