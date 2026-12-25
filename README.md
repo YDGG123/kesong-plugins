@@ -8,6 +8,7 @@
 index.json              # 客户端添加的插件源地址（HTTPS 原始文件链接）
 plugins/<plugin-id>/    # 各官方插件源码（plugin.json / index.js / locales / kesong.sig.json）
 docs/SIGNING.md         # 签名与发布流程
+docs/OPEN_SOURCE_REFERENCES.md # 参考来源与许可说明（总览）
 docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说明
 ```
 
@@ -41,7 +42,9 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 
 ## 来源与许可
 
-QQ 音乐插件中四种登录方式与每日推荐 / 猜你喜欢（听歌模式与音乐风格）推荐接口的参考来源、使用范围与许可证说明见 [docs/QQ_LOGIN_SOURCES.md](docs/QQ_LOGIN_SOURCES.md)。
+可颂音乐 App 与官方插件的整体参考来源、第三方补源与许可说明见 [docs/OPEN_SOURCE_REFERENCES.md](docs/OPEN_SOURCE_REFERENCES.md)。
+
+QQ 音乐插件中四种登录方式、每日推荐 / 猜你喜欢（听歌模式与音乐风格）与「不喜欢」接口的详细来源与许可证说明见 [docs/QQ_LOGIN_SOURCES.md](docs/QQ_LOGIN_SOURCES.md)。
 
 ## 签名
 
