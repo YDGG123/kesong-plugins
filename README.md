@@ -30,7 +30,6 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 |---|---|---|
 | `kesong-qq` | `qq` | 搜索、vkey 取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
 | `kesong-vkeys` | `vkeys` | QQ 音乐的社区备用音源（`foreignSongs: true`） |
-| `kesong-haitang` | `haitang` | 酷我音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-jbsou` | `jbsou` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-buguyy` | `buguyy` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-mitu` | `mitu` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |

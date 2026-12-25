@@ -4,12 +4,12 @@
   "plugins": [
     {
       "id": "kesong-qq",
-      "version": "1.4.0",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-qq-1.4.0.mplugin",
-      "sha256": "1cfce27e1d0b6b9d9ad76a985298fb12eeaf6c7b514ae867c36ff585af7e96a7",
+      "version": "1.4.3",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.8/kesong-qq-1.4.3.mplugin",
+      "sha256": "c5235552e35302e70cd52ba75a9777deae58e9df2b4f1dfe55b279579c727c16",
       "name": "QQ 音乐",
       "author": "可颂",
-      "description": "搜索、vkey 取流、歌词与 QQ 音乐账号（微信扫码 / 手机 QQ 扫码 / QQ 音乐 App 扫码 / 手机号验证码登录、歌单、喜欢、每日推荐、猜你喜欢（听歌模式与音乐风格）与写入）。"
+      "description": "搜索、vkey 取流、歌词与 QQ 音乐账号（微信扫码 / 手机 QQ 扫码 / QQ 音乐 App 扫码 / 手机号验证码登录、歌单、喜欢、每日推荐、猜你喜欢（听歌模式与音乐风格）、会员、不喜欢同步与云端写入）。"
     },
     {
       "id": "kesong-vkeys",
