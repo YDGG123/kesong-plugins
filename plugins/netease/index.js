@@ -1,0 +1,1179 @@
+'use strict';
+
+// 可颂官方插件：网易云音乐（搜索 / 取流 / 歌词 / 账号资料库 / 推荐 / 云端写入）。
+// 接口协议独立实现（eapi 加密请求层），扫码登录风控（8821）时回退桌面网页登录。
+module.exports.activate = function (host) {
+  var SOURCE_ID = 'netease';
+  var EAPI_HOST = 'https://interface.music.163.com';
+  var EAPI_KEY = 'e82ckenh8dichen8';
+  var EAPI_SEP = '-36cd479b6b5-';
+  var COOKIE_DOMAIN = 'interface.music.163.com';
+  var UA =
+    'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    'Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.17.204416';
+  var APPVER = '3.1.17.204416';
+  var VERSIONCODE = '140';
+  var DEVICE_ID_RE = /^[0-9A-F]{52}$/;
+  // 手机 UA 打开首页会进手机版页面（没有登录入口）；用桌面 Chrome UA 直接进桌面登录页（扫码 + 手机号登录）。
+  var WEB_LOGIN_URL = 'https://music.163.com/login';
+  var WEB_LOGIN_UA =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    'Chrome/120.0.0.0 Safari/537.36';
+  var PLAYLISTS_KEY = 'playlists.v1';
+  // 私人漫游可选项目录：听歌模式与场景模式都走同一个 /api/v1/radio/get，
+  // 只是请求体带 mode（场景再带 subMode）；非法值服务端会静默按默认推荐，所以插件侧做白名单。
+  var FM_MODES = [
+    { id: 'mode:DEFAULT', name: '默认模式', hint: '沿着当前口味推荐', mode: 'DEFAULT', subMode: '' },
+    { id: 'mode:FAMILIAR', name: '熟悉模式', hint: '常听与相似歌曲', mode: 'FAMILIAR', subMode: '' },
+    { id: 'mode:EXPLORE', name: '探索模式', hint: '偏好的曲风与潜力新歌', mode: 'EXPLORE', subMode: '' },
+  ];
+  var FM_SCENES = [
+    { id: 'scene:EXERCISE', name: '运动', hint: '动起来更带感', mode: 'SCENE_RCMD', subMode: 'EXERCISE' },
+    { id: 'scene:FOCUS', name: '专注', hint: '安静做点事', mode: 'SCENE_RCMD', subMode: 'FOCUS' },
+    { id: 'scene:NIGHT_EMO', name: '夜间 emo', hint: '夜深慢慢听', mode: 'SCENE_RCMD', subMode: 'NIGHT_EMO' },
+  ];
+
+  var sessionCache = null;
+  var mutationChain = Promise.resolve();
+
+  // ---------- 基础工具 ----------
+
+  function asText(value) {
+    if (value == null) return '';
+    return String(value).trim();
+  }
+
+  function asInt(value) {
+    var n = Number(value);
+    if (!isFinite(n)) return 0;
+    return Math.floor(n);
+  }
+
+  function clampInt(value, min, max) {
+    var n = asInt(value);
+    if (n < min) return min;
+    if (n > max) return max;
+    return n;
+  }
+
+  async function randomHex(length) {
+    var bytes = await host.crypto.randomBytes(Math.ceil(length / 2));
+    return (await host.codec.hex.encode(bytes)).slice(0, length);
+  }
+
+  async function ensureDeviceId() {
+    var existing = asText(host.storage.get('device.v1', ''));
+    if (DEVICE_ID_RE.test(existing)) return existing;
+    var id = (await randomHex(52)).toUpperCase();
+    host.storage.set('device.v1', id);
+    return id;
+  }
+
+  function httpsImage(url) {
+    var text = asText(url);
+    if (!text) return '';
+    if (text.indexOf('http://') === 0) return 'https://' + text.slice('http://'.length);
+    return text;
+  }
+
+  function coverUrl(url, size) {
+    var base = httpsImage(url);
+    if (!base) return '';
+    if (base.indexOf('?') >= 0) return base;
+    return base + '?param=' + size + 'y' + size;
+  }
+
+  function memberLabelOf(vipType) {
+    if (!vipType) return '';
+    if (vipType === 11) return '黑胶VIP';
+    return 'VIP';
+  }
+
+  function isAuthError(error) {
+    return !!error && error.code === 'auth-required';
+  }
+
+  function isRateLimitedCode(code) {
+    return code === -462 || code === 405 || code === -460 || code === -461 || code === 429;
+  }
+
+  function ensureOk(json, what) {
+    var code = json && json.code;
+    if (code === 200) return json;
+    if (code === 301 || code === 302 || code === 401) {
+      throw host.sources.error('auth-required', '网易云登录已失效，请重新登录');
+    }
+    if (isRateLimitedCode(code)) {
+      throw host.sources.error('rate-limited', '网易云要求安全验证或限制了请求，请稍后重试');
+    }
+    var msg = asText(json && (json.message || json.msg));
+    throw new Error(
+      '网易云' + (what || '接口') + '失败' +
+      (code != null ? '（' + code + '）' : '') +
+      (msg ? '：' + msg : ''),
+    );
+  }
+
+  // ---------- eapi 请求层 ----------
+
+  function eapiUrl(path) {
+    return EAPI_HOST + path.replace(/^\/api\//, '/eapi/');
+  }
+
+  async function eapi(path, data, opts) {
+    opts = opts || {};
+    var deviceId = await ensureDeviceId();
+    var body = Object.assign({}, data || {});
+    var csrf = asText(await host.net.cookies.get('__csrf'));
+    var musicU = asText(await host.net.cookies.get('MUSIC_U'));
+    var now = Date.now();
+    body.header = {
+      os: 'pc',
+      appver: APPVER,
+      deviceId: deviceId,
+      osver: 'Microsoft-Windows-10-Professional-build-19045-64bit',
+      channel: 'netease',
+      versioncode: VERSIONCODE,
+      buildver: String(Math.floor(now / 1000)),
+      resolution: '1920x1080',
+      requestId: now + '_' + String(Math.floor(Math.random() * 10000)).padStart(4, '0'),
+      __csrf: csrf,
+      MUSIC_U: musicU,
+    };
+    body.e_r = false;
+    var text = JSON.stringify(body);
+    var digest = await host.crypto.md5(
+      'nobody' + path + 'use' + text + 'md5forencrypt',
+      'hex',
+    );
+    var plain = path + EAPI_SEP + text + EAPI_SEP + digest;
+    var params = (await host.crypto.aes.encrypt(plain, EAPI_KEY, {
+      mode: 'ecb',
+      output: 'hex',
+    })).toUpperCase();
+    var res = await host.net.fetch(eapiUrl(path), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': UA,
+        Referer: 'https://music.163.com/',
+      },
+      body: 'params=' + params,
+      timeout: opts.timeout || 15000,
+      cookies: opts.cookies !== false,
+    });
+    if (res.status === 429) {
+      throw host.sources.error('rate-limited', '网易云请求太频繁，请稍后再试');
+    }
+    if (!res.ok) {
+      throw host.sources.error('network', '网易云接口请求失败（HTTP ' + res.status + '）');
+    }
+    var json;
+    try {
+      json = await res.json();
+    } catch (e) {
+      throw new Error('网易云接口返回格式异常');
+    }
+    if (!json || typeof json !== 'object') {
+      throw new Error('网易云接口返回格式异常');
+    }
+    return json;
+  }
+
+  // ---------- Cookie 回灌 ----------
+
+  async function applyCookies(cookies) {
+    // 先按名删除旧 Cookie（remove 不分域名/路径），再写入 API host，避免同名重复导致串号。
+    var names = ['MUSIC_U', '__csrf', 'NMTID'];
+    var i;
+    for (i = 0; i < names.length; i++) {
+      if (asText(cookies[names[i]])) {
+        try {
+          await host.net.cookies.remove(names[i]);
+        } catch (e) {}
+      }
+    }
+    for (i = 0; i < names.length; i++) {
+      var name = names[i];
+      var value = asText(cookies[name]);
+      if (!value) continue;
+      await host.net.cookies.set(name, value, { domain: COOKIE_DOMAIN, path: '/' });
+    }
+  }
+
+  async function normalizeAuthCookies(preferred) {
+    var src = preferred && typeof preferred === 'object' ? preferred : {};
+    var mu = asText(src.MUSIC_U) || asText(await host.net.cookies.get('MUSIC_U'));
+    if (!mu) return false;
+    var csrf = asText(src.__csrf) || asText(await host.net.cookies.get('__csrf'));
+    var nmtid = asText(src.NMTID) || asText(await host.net.cookies.get('NMTID'));
+    await applyCookies({ MUSIC_U: mu, __csrf: csrf, NMTID: nmtid });
+    return true;
+  }
+
+  // ---------- 会话 ----------
+
+  async function readCredentials(userId) {
+    return {
+      v: 1,
+      MUSIC_U: asText(await host.net.cookies.get('MUSIC_U')),
+      __csrf: asText(await host.net.cookies.get('__csrf')),
+      NMTID: asText(await host.net.cookies.get('NMTID')),
+      userId: userId,
+    };
+  }
+
+  async function buildSession(profile) {
+    var userId = asText(profile.userId);
+    var vipType = asInt(profile.vipType);
+    var credentials = await readCredentials(userId);
+    return {
+      userId: userId,
+      nickname: asText(profile.nickname),
+      avatarUrl: httpsImage(profile.avatarUrl),
+      vipType: String(vipType),
+      membershipLabel: memberLabelOf(vipType),
+      isMember: vipType > 0,
+      credentials: credentials,
+    };
+  }
+
+  function clearAccountCaches() {
+    try {
+      host.storage.remove(PLAYLISTS_KEY);
+    } catch (e) {}
+  }
+
+  async function saveSession(session) {
+    var ownerChanged =
+      !!sessionCache && !!session && asText(sessionCache.userId) !== asText(session.userId);
+    if (ownerChanged) clearAccountCaches();
+    sessionCache = session;
+    try {
+      await host.secrets.set('session', JSON.stringify(session));
+    } catch (e) {
+      // secrets 写失败不影响本次登录，下次可通过 restoreSession 重建。
+    }
+  }
+
+  async function ensureSession() {
+    if (sessionCache && asText(sessionCache.userId)) return sessionCache;
+    try {
+      var raw = await host.secrets.get('session');
+      if (raw && typeof raw === 'string') {
+        var parsed = JSON.parse(raw);
+        if (
+          parsed &&
+          asText(parsed.userId) &&
+          parsed.credentials &&
+          asText(parsed.credentials.MUSIC_U)
+        ) {
+          sessionCache = parsed;
+          return sessionCache;
+        }
+      }
+    } catch (e) {}
+    throw host.sources.error('auth-required', '请先登录网易云音乐');
+  }
+
+  async function verifyAndBuildSession() {
+    var json = await eapi('/api/w/nuser/account/get', {});
+    ensureOk(json, '获取账号信息');
+    var profile = json.profile;
+    if (!profile || !asText(profile.userId)) {
+      throw host.sources.error('auth-required', '网易云登录没有拿到账号资料，请重试');
+    }
+    var session = await buildSession(profile);
+    await saveSession(session);
+    return session;
+  }
+
+  // ---------- auth@1 ----------
+
+  function getLoginMethods() {
+    return [
+      { id: 'qr', label: '扫码登录', kind: 'qr' },
+      { id: 'web', label: '网页登录', kind: 'web' },
+    ];
+  }
+
+  async function createQrLogin() {
+    var json = await eapi('/api/login/qrcode/unikey', { type: 3 });
+    ensureOk(json, '获取登录二维码');
+    var key = asText(json.unikey);
+    if (!key) throw new Error('网易云没有返回登录二维码，请重试');
+    return {
+      qrId: key,
+      qrText: 'https://music.163.com/login?codekey=' + key,
+      expiresInMs: 300000,
+      pollIntervalMs: 2500,
+      message: '打开网易云音乐 App 扫码登录',
+    };
+  }
+
+  async function pollQrLogin(qrId) {
+    var key = asText(qrId);
+    if (!key) throw new Error('二维码票据为空');
+    var json = await eapi('/api/login/qrcode/client/login', { key: key, type: 3 });
+    var code = json && json.code;
+    if (code === 801) return { status: 'pending', message: '等待扫码…' };
+    if (code === 802) return { status: 'scanned', message: '已扫码，请在手机上确认' };
+    if (code === 800) return { status: 'expired' };
+    if (code === 803) {
+      var normalized = await normalizeAuthCookies(null);
+      if (!normalized) {
+        throw host.sources.error('auth-required', '登录成功但没拿到网易云凭证，请重试');
+      }
+      var session = await verifyAndBuildSession();
+      return { status: 'confirmed', session: session };
+    }
+    if (code === 8821) {
+      host.log.warn('网易云扫码登录被风控拦截（8821），引导用户使用网页登录');
+      return {
+        status: 'cancelled',
+        message: '网易云风控拦截了扫码登录，请改用「网页登录」',
+      };
+    }
+    if (code === 301 || code === 302 || code === 401) {
+      throw host.sources.error('auth-required', '网易云登录已失效，请重新登录');
+    }
+    if (isRateLimitedCode(code)) {
+      throw host.sources.error('rate-limited', '网易云要求安全验证，请稍后重试');
+    }
+    var msg = asText(json && (json.message || json.msg));
+    throw new Error(
+      '网易云扫码登录失败' + (code != null ? '（' + code + '）' : '') + (msg ? '：' + msg : ''),
+    );
+  }
+
+  function cancelLogin() {
+    // 单次轮询无需服务端取消。
+  }
+
+  async function webLogin() {
+    var res = await host.ui.openWebSession({
+      url: WEB_LOGIN_URL,
+      title: '登录网易云音乐',
+      userAgent: WEB_LOGIN_UA,
+      finish: { cookie: 'MUSIC_U' },
+      timeoutMs: 600000,
+    });
+    var cookies =
+      res && res.cookies && typeof res.cookies === 'object' ? res.cookies : {};
+    if (!asText(cookies.MUSIC_U)) {
+      throw host.sources.error('auth-required', '网页登录没有拿到网易云凭证，请重试');
+    }
+    await applyCookies(cookies);
+    host.log.info('网易云网页登录已拿到 MUSIC_U，正在校验账号');
+    return await verifyAndBuildSession();
+  }
+
+  async function restoreSession(credentials) {
+    if (!credentials || typeof credentials !== 'object') return null;
+    if (!asText(credentials.MUSIC_U)) return null;
+    await applyCookies(credentials);
+    try {
+      return await verifyAndBuildSession();
+    } catch (e) {
+      if (isAuthError(e)) return null;
+      throw e;
+    }
+  }
+
+  async function refreshSession(credentials) {
+    // 网易云的 /api/login/token/refresh 对网页 Cookie 会话不适用（真机返回 400），
+    // 这里改为直接重新校验当前会话：有效则刷新会话资料，确实失效才返回 null。
+    return await restoreSession(credentials);
+  }
+
+  async function logout() {
+    sessionCache = null;
+    try {
+      await host.secrets.remove('session');
+    } catch (e) {}
+    clearAccountCaches();
+    try {
+      await host.net.cookies.clear();
+    } catch (e) {}
+  }
+
+  // ---------- 歌曲 / 歌单映射 ----------
+
+  function qualityFromLevel(level) {
+    var l = asText(level).toLowerCase();
+    if (l === 'hires' || l === 'lossless' || l === 'sky') return 'flac';
+    if (l === 'exhigh' || l === 'higher') return '320k';
+    return '128k';
+  }
+
+  function mapSong(song, privilege) {
+    if (!song || song.id == null) return null;
+    var priv = privilege && typeof privilege === 'object' ? privilege : song.privilege || {};
+    var ar = song.ar || song.artists || [];
+    var artists = [];
+    for (var i = 0; i < ar.length; i++) {
+      var an = asText(ar[i] && ar[i].name);
+      if (an) artists.push({ name: an });
+    }
+    if (!artists.length) artists.push({ name: '未知歌手' });
+    var al = song.al || song.album || {};
+    var fee = priv.fee != null ? priv.fee : song.fee;
+    var level = asText(priv.maxBrLevel);
+    var quality;
+    if (level) {
+      quality = qualityFromLevel(level);
+    } else if (song.hr || song.sq) {
+      quality = 'flac';
+    } else if (song.h) {
+      quality = '320k';
+    } else {
+      quality = '128k';
+    }
+    var dto = {
+      id: String(song.id),
+      title: asText(song.name) || '未知歌曲',
+      artists: artists,
+      durationMs: asInt(song.dt != null ? song.dt : song.duration),
+      coverUrl: coverUrl(al.picUrl || song.picUrl || (song.album && song.album.picUrl), 400),
+      vip: fee === 1,
+      quality: quality,
+      data: {
+        fee: fee != null ? fee : 0,
+        pl: asInt(priv.pl),
+        maxBrLevel: level,
+        st: asInt(priv.st),
+      },
+    };
+    var albumName = asText(al.name);
+    if (albumName) dto.album = { name: albumName };
+    return dto;
+  }
+
+  function mapSearchPlaylist(raw) {
+    if (!raw || raw.id == null) return null;
+    var id = asText(raw.id);
+    var name = asText(raw.name);
+    if (!id || !name) return null;
+    var creator = asText(
+      (raw.creator && raw.creator.nickname) || raw.nickname || raw.creatorName,
+    );
+    var description = asText(raw.description);
+    if (description.length > 300) description = description.slice(0, 300);
+    return {
+      id: id,
+      name: name,
+      coverUrl: coverUrl(raw.coverImgUrl || raw.coverUrl, 400),
+      creator: creator,
+      trackCount: asInt(raw.trackCount),
+      playCount: asInt(raw.playCount),
+      description: description,
+      data: {
+        specialType: asInt(raw.specialType),
+        subscribed: raw.subscribed === true,
+      },
+    };
+  }
+
+  function mapSongsInOrder(ids, songs) {
+    var byId = {};
+    for (var i = 0; i < songs.length; i++) {
+      if (songs[i]) byId[String(songs[i].id)] = songs[i];
+    }
+    var out = [];
+    for (var j = 0; j < ids.length; j++) {
+      var dto = byId[String(ids[j])];
+      if (dto) out.push(dto);
+    }
+    return out;
+  }
+
+  async function fetchSongDetails(ids) {
+    var out = [];
+    for (var i = 0; i < ids.length; i += 200) {
+      var batch = ids.slice(i, i + 200);
+      var c = JSON.stringify(batch.map(function (id) { return { id: Number(id) }; }));
+      var json = await eapi('/api/v3/song/detail', { c: c }, { timeout: 25000 });
+      ensureOk(json, '获取歌曲详情');
+      var songs = json.songs || [];
+      var privs = json.privileges || [];
+      var privById = {};
+      for (var p = 0; p < privs.length; p++) {
+        if (privs[p] && privs[p].id != null) privById[String(privs[p].id)] = privs[p];
+      }
+      for (var j = 0; j < songs.length; j++) {
+        var s = songs[j];
+        var dto = mapSong(s, privById[String(s.id)] || privs[j]);
+        if (dto) out.push(dto);
+      }
+    }
+    return out;
+  }
+
+  function mapPlaylist(raw, uid) {
+    var specialType = asInt(raw.specialType);
+    var subscribed = raw.subscribed === true;
+    return {
+      id: String(raw.id),
+      name: asText(raw.name) || '未命名歌单',
+      coverUrl: coverUrl(raw.coverImgUrl, 400),
+      trackCount: asInt(raw.trackCount),
+      isOwn: String(raw.userId) === String(uid) && !subscribed,
+      isLiked: specialType === 5,
+      data: {
+        specialType: specialType,
+        subscribed: subscribed,
+        creatorId: asText(raw.userId),
+      },
+    };
+  }
+
+  // ---------- search@1 ----------
+
+  async function searchSongs(keyword, page, pageSize) {
+    var kw = asText(keyword);
+    if (!kw) return { items: [], total: 0, hasMore: false };
+    var p = Math.max(1, asInt(page) || 1);
+    var size = clampInt(asInt(pageSize) || 20, 1, 30);
+    var offset = (p - 1) * size;
+    var json = await eapi('/api/cloudsearch/pc', {
+      s: kw,
+      type: 1,
+      limit: size,
+      offset: offset,
+      total: true,
+    });
+    ensureOk(json, '搜索');
+    var result = json.result || {};
+    var songs = result.songs || [];
+    var items = [];
+    for (var i = 0; i < songs.length; i++) {
+      var dto = mapSong(songs[i], null);
+      if (dto) items.push(dto);
+    }
+    var total = asInt(result.songCount);
+    if (!total) total = items.length;
+    return { items: items, total: total, hasMore: offset + items.length < total };
+  }
+
+  async function searchPlaylists(keyword, page, pageSize) {
+    var kw = asText(keyword);
+    if (!kw) return { items: [], total: 0, hasMore: false };
+    var p = Math.max(1, asInt(page) || 1);
+    var size = clampInt(asInt(pageSize) || 20, 1, 30);
+    var offset = (p - 1) * size;
+    var json = await eapi('/api/cloudsearch/pc', {
+      s: kw,
+      type: 1000,
+      limit: size,
+      offset: offset,
+      total: true,
+    });
+    ensureOk(json, '搜索歌单');
+    var result = json.result || {};
+    var list = Array.isArray(result.playlists) ? result.playlists : [];
+    var items = [];
+    for (var i = 0; i < list.length; i++) {
+      var dto = mapSearchPlaylist(list[i]);
+      if (dto) items.push(dto);
+    }
+    var total = asInt(result.playlistCount);
+    if (!total) total = items.length;
+    return {
+      items: items,
+      total: total,
+      hasMore: items.length > 0 && offset + items.length < total,
+    };
+  }
+
+  // 公开歌单取曲：不要求登录，用搜索结果带回的歌单 id 直接读公开详情。
+  async function getPublicPlaylistTracks(playlist, page, pageSize) {
+    var raw = playlist && typeof playlist === 'object' ? playlist : {};
+    var pid = raw.id != null
+      ? asText(raw.id)
+      : (typeof playlist === 'string' || typeof playlist === 'number' ? asText(playlist) : '');
+    if (!pid) throw new Error('缺少歌单 id');
+    return await tracksPageOfPlaylist(pid, page, pageSize);
+  }
+
+  // ---------- playback.audio@1 ----------
+
+  var LEVEL_PLANS = {
+    lossless: [
+      { level: 'lossless', quality: 'lossless', bitrate: 999000 },
+      { level: 'exhigh', quality: 'high', bitrate: 320000 },
+      { level: 'standard', quality: 'standard', bitrate: 128000 },
+    ],
+    high: [
+      { level: 'exhigh', quality: 'high', bitrate: 320000 },
+      { level: 'standard', quality: 'standard', bitrate: 128000 },
+    ],
+    standard: [{ level: 'standard', quality: 'standard', bitrate: 128000 }],
+  };
+
+  async function getAudioSource(song, preference) {
+    var id = asInt(song && song.id);
+    if (!id) throw new Error('缺少歌曲 id');
+    var plan = LEVEL_PLANS[asText(preference)] || LEVEL_PLANS.lossless;
+    for (var i = 0; i < plan.length; i++) {
+      var step = plan[i];
+      var json = await eapi(
+        '/api/song/enhance/player/url/v1',
+        { ids: '[' + id + ']', level: step.level, encodeType: 'flac' },
+        { timeout: 20000 },
+      );
+      ensureOk(json, '获取播放地址');
+      var item = json.data && json.data[0];
+      if (!item || !asText(item.url)) continue;
+      var format = (asText(item.type) || 'mp3').toLowerCase();
+      return {
+        url: asText(item.url),
+        format: format,
+        bitrate: asInt(item.br) > 0 ? asInt(item.br) : step.bitrate,
+        quality: step.quality,
+        headers: { 'User-Agent': UA },
+        partial: item.freeTrialInfo != null,
+      };
+    }
+    throw host.sources.error(
+      'no-stream',
+      '网易云没有返回可播放地址（可能无版权、需登录或需要 VIP）',
+    );
+  }
+
+  // ---------- lyrics@1 ----------
+
+  async function getLyrics(song) {
+    var id = asInt(song && song.id);
+    if (!id) return null;
+    var json = await eapi('/api/song/lyric', {
+      id: id,
+      tv: -1,
+      lv: -1,
+      rv: -1,
+      kv: -1,
+      _nmclfl: 1,
+    });
+    ensureOk(json, '获取歌词');
+    var lrc = json.lrc && typeof json.lrc.lyric === 'string' ? json.lrc.lyric : '';
+    if (!lrc.trim()) return null;
+    return { raw: lrc, format: 'lrc' };
+  }
+
+  // ---------- library@1 ----------
+
+  function readPlaylistCache() {
+    try {
+      var raw = host.storage.get(PLAYLISTS_KEY, null);
+      if (!raw || typeof raw !== 'object' || !Array.isArray(raw.items)) return null;
+      return raw;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function fetchUserPlaylists() {
+    var session = await ensureSession();
+    var uid = session.userId;
+    var all = [];
+    var offset = 0;
+    for (var page = 0; page < 10; page++) {
+      var json = await eapi(
+        '/api/user/playlist',
+        { uid: uid, limit: 1000, offset: offset, includeVideo: false },
+        { timeout: 25000 },
+      );
+      ensureOk(json, '获取歌单列表');
+      var list = json.playlist || [];
+      for (var i = 0; i < list.length; i++) all.push(list[i]);
+      if (!json.more || !list.length) break;
+      offset += list.length;
+    }
+    var items = [];
+    var likedId = '';
+    for (var j = 0; j < all.length; j++) {
+      if (!all[j] || all[j].id == null) continue;
+      var dto = mapPlaylist(all[j], uid);
+      if (dto.isLiked) likedId = dto.id;
+      items.push(dto);
+    }
+    var cache = { owner: uid, likedId: likedId, items: items, at: Date.now() };
+    host.storage.set(PLAYLISTS_KEY, cache);
+    return cache;
+  }
+
+  async function ensurePlaylistCache() {
+    var session = await ensureSession();
+    var cache = readPlaylistCache();
+    if (cache && String(cache.owner) === String(session.userId)) return cache;
+    return await fetchUserPlaylists();
+  }
+
+  async function getUserPlaylists() {
+    var cache = await ensurePlaylistCache();
+    return cache.items;
+  }
+
+  async function fetchPlaylistTrackIds(pid) {
+    var json = await eapi(
+      '/api/v6/playlist/detail',
+      { id: pid, n: 0, s: 0 },
+      { timeout: 25000 },
+    );
+    ensureOk(json, '获取歌单');
+    var pl = json.playlist;
+    if (!pl) throw new Error('网易云没有返回这个歌单');
+    var ids = [];
+    var trackIds = Array.isArray(pl.trackIds) ? pl.trackIds : [];
+    for (var i = 0; i < trackIds.length; i++) {
+      var id = asInt(trackIds[i] && trackIds[i].id);
+      if (id > 0) ids.push(id);
+    }
+    if (!ids.length && Array.isArray(pl.tracks)) {
+      for (var j = 0; j < pl.tracks.length; j++) {
+        var sid = asInt(pl.tracks[j] && pl.tracks[j].id);
+        if (sid > 0) ids.push(sid);
+      }
+    }
+    return { ids: ids, playlist: pl };
+  }
+
+  async function tracksPageOfPlaylist(pid, page, pageSize) {
+    var p = Math.max(1, asInt(page) || 1);
+    var size = clampInt(asInt(pageSize) || 300, 1, 300);
+    var detail = await fetchPlaylistTrackIds(pid);
+    var ids = detail.ids;
+    var total = ids.length;
+    var start = (p - 1) * size;
+    var slice = ids.slice(start, start + size);
+    var songs = slice.length ? await fetchSongDetails(slice) : [];
+    var items = mapSongsInOrder(slice, songs);
+    return { items: items, total: total, hasMore: start + slice.length < total };
+  }
+
+  async function getPlaylistTracks(playlistId, page, pageSize) {
+    await ensureSession();
+    var pid = asText(playlistId);
+    if (!pid) throw new Error('缺少歌单 id');
+    return await tracksPageOfPlaylist(pid, page, pageSize);
+  }
+
+  async function getLikedSongs(page, pageSize) {
+    await ensureSession();
+    var cache = await ensurePlaylistCache();
+    if (!cache.likedId) cache = await fetchUserPlaylists();
+    if (!cache.likedId) return { items: [], total: 0, hasMore: false };
+    return await tracksPageOfPlaylist(cache.likedId, page, pageSize);
+  }
+
+  // ---------- recommendations@1 ----------
+
+  async function getDailySongs() {
+    await ensureSession();
+    var json = await eapi('/api/v3/discovery/recommend/songs', {}, { timeout: 20000 });
+    ensureOk(json, '获取每日推荐');
+    var data = json.data || {};
+    var list = data.dailySongs || data.songs || [];
+    var items = [];
+    for (var i = 0; i < list.length; i++) {
+      var dto = mapSong(list[i], null);
+      if (dto) items.push(dto);
+    }
+    return items;
+  }
+
+  function getFmChannels() {
+    return [{ id: 'fm', name: '私人漫游', hint: '网易云私人 FM', personal: true }];
+  }
+
+  function getRecommendationEntries() {
+    return [
+      {
+        id: 'fm',
+        name: '私人漫游',
+        hint: '网易云私人 FM',
+        icon: 'radio',
+        personal: true,
+      },
+    ];
+  }
+
+  function resolveFmOption(optionId) {
+    var id = asText(optionId);
+    if (!id) return null;
+    var all = FM_MODES.concat(FM_SCENES);
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].id === id) return all[i];
+    }
+    throw new Error('不支持的听歌模式或场景');
+  }
+
+  function getFmOptions(channelId) {
+    var channel = asText(channelId);
+    if (channel && channel !== 'fm') {
+      return { groups: [], selectedId: '', subtitle: '' };
+    }
+    function optionOf(item) {
+      return { id: item.id, name: item.name, hint: item.hint };
+    }
+    return {
+      groups: [
+        { id: 'mode', title: '听歌模式', layout: 'chips', options: FM_MODES.map(optionOf) },
+        { id: 'scene', title: '场景模式', layout: 'grid', options: FM_SCENES.map(optionOf) },
+      ],
+      selectedId: 'mode:DEFAULT',
+      subtitle: '选个听歌模式或场景，点一下开播',
+    };
+  }
+
+  async function fetchFmBatch(optionId) {
+    var option = resolveFmOption(optionId);
+    var data = {};
+    if (option) {
+      data.mode = option.mode;
+      if (option.subMode) data.subMode = option.subMode;
+    }
+    var json = await eapi('/api/v1/radio/get', data, { timeout: 20000 });
+    ensureOk(json, '获取私人漫游');
+    var list = json.data || [];
+    var items = [];
+    for (var i = 0; i < list.length; i++) {
+      var dto = mapSong(list[i], null);
+      if (dto) items.push(dto);
+    }
+    return items;
+  }
+
+  async function getFmTracks(channelId, optionId) {
+    await ensureSession();
+    var items = await fetchFmBatch(optionId);
+    return { items: items, total: items.length, hasMore: true };
+  }
+
+  async function reportFmFeedback(song, feedback) {
+    await ensureSession();
+    var fb = feedback && typeof feedback === 'object' ? feedback : {};
+    var optionId = asText(fb.optionId);
+    resolveFmOption(optionId);
+    var isGarbage = fb.garbage === true || asText(fb.action) === 'garbage';
+    if (isGarbage) {
+      var songId = asInt(song && song.id);
+      if (!songId) throw new Error('缺少歌曲 id');
+      var playtime = Math.max(25, asInt(fb.playtime) || 25);
+      var trash = await eapi('/api/radio/trash/add', {
+        songId: songId,
+        alg: 'RT',
+        time: playtime,
+      });
+      ensureOk(trash, '私人漫游垃圾桶');
+    }
+    return await fetchFmBatch(optionId);
+  }
+
+  function collectReplacementSongs(node, out) {
+    if (!node) return;
+    if (Array.isArray(node)) {
+      for (var i = 0; i < node.length; i++) collectReplacementSongs(node[i], out);
+      return;
+    }
+    if (typeof node !== 'object') return;
+    if (node.id != null && (node.name || node.ar || node.al)) {
+      out.push(node);
+      return;
+    }
+    if (node.data) collectReplacementSongs(node.data, out);
+    if (node.song) collectReplacementSongs(node.song, out);
+    if (node.songs) collectReplacementSongs(node.songs, out);
+  }
+
+  function collectDailyReplacements(json) {
+    var raw = [];
+    collectReplacementSongs(json && json.data, raw);
+    collectReplacementSongs(json && json.song, raw);
+    collectReplacementSongs(json && json.songs, raw);
+    var seen = {};
+    var items = [];
+    for (var i = 0; i < raw.length; i++) {
+      var dto = mapSong(raw[i], null);
+      if (!dto || seen[dto.id]) continue;
+      seen[dto.id] = true;
+      items.push(dto);
+    }
+    return items;
+  }
+
+  function throwIfAuthOrRateLimit(json, what) {
+    if (!json || !json.code) return;
+    if (isRateLimitedCode(json.code)) {
+      throw host.sources.error('rate-limited', '网易云要求安全验证，请稍后重试');
+    }
+    if (json.code === 301 || json.code === 302 || json.code === 401) {
+      throw host.sources.error('auth-required', '网易云登录已失效，请重新登录');
+    }
+  }
+
+  async function reportDailyFeedback(song) {
+    await ensureSession();
+    var id = asInt(song && song.id);
+    if (!id) throw new Error('缺少歌曲 id');
+    var json = await eapi('/api/v2/discovery/recommend/dislike', {
+      resId: id,
+      resType: 4,
+      sceneType: 1,
+    });
+    throwIfAuthOrRateLimit(json, '每日推荐不感兴趣');
+    var registered = !!json && json.code === 200;
+    var used = '新版接口';
+    var items = registered ? collectDailyReplacements(json) : [];
+    if (!items.length) {
+      // 新版接口只登记「不感兴趣」，真机实测不返回替换新歌；再调旧接口取补位歌
+      // （公开文档：返回一首新推荐歌）。新版已登记成功时，旧接口失败不影响结果。
+      try {
+        var old = await eapi('/api/recommend/songs/dislike', { id: id });
+        if (registered) {
+          if (old && old.code === 200) {
+            items = collectDailyReplacements(old);
+            if (items.length) used = '旧接口';
+            else host.log.warn('网易云每日推荐不感兴趣已登记，旧接口没有返回替换新歌');
+          } else {
+            host.log.warn('网易云每日推荐不感兴趣已登记，旧接口取补位歌失败（' + ((old && old.code) != null ? old.code : '无返回') + '）');
+          }
+        } else {
+          throwIfAuthOrRateLimit(old, '每日推荐不感兴趣');
+          ensureOk(old, '每日推荐不感兴趣');
+          items = collectDailyReplacements(old);
+          used = '旧接口';
+        }
+      } catch (e) {
+        if (!registered) throw e;
+        host.log.warn('网易云每日推荐不感兴趣已登记，旧接口取补位歌异常：' + (e && e.message ? e.message : e));
+      }
+    }
+    host.log.info('网易云每日推荐不感兴趣完成（' + used + '，替换新歌 ' + items.length + ' 首）');
+    return items;
+  }
+
+  // ---------- mutations@1 ----------
+
+  function enqueueMutation(fn) {
+    var result = mutationChain.then(function () {
+      return fn();
+    });
+    mutationChain = result.then(
+      function () {},
+      function () {},
+    );
+    return result;
+  }
+
+  async function assertWritablePlaylist(pid) {
+    var cache = await ensurePlaylistCache();
+    var find = function () {
+      for (var i = 0; i < cache.items.length; i++) {
+        if (String(cache.items[i].id) === String(pid)) return cache.items[i];
+      }
+      return null;
+    };
+    var found = find();
+    if (!found) {
+      cache = await fetchUserPlaylists();
+      found = find();
+    }
+    if (!found) throw new Error('找不到这个歌单，请刷新后重试');
+    if (found.isLiked) throw new Error('「我喜欢的音乐」不支持这样编辑');
+    if (!found.isOwn) throw new Error('只能编辑自己创建的歌单');
+    return found;
+  }
+
+  async function fetchLikedIdsFresh() {
+    var cache = await ensurePlaylistCache();
+    if (!cache.likedId) cache = await fetchUserPlaylists();
+    if (!cache.likedId) return [];
+    var detail = await fetchPlaylistTrackIds(cache.likedId);
+    return detail.ids;
+  }
+
+  async function likeSong(song, liked) {
+    await ensureSession();
+    return await enqueueMutation(async function () {
+      var id = asInt(song && song.id);
+      if (!id) throw new Error('缺少歌曲 id');
+      var want = liked === true;
+      var json = await eapi('/api/radio/like', {
+        alg: 'itembased',
+        trackId: id,
+        like: want,
+        time: '3',
+      });
+      ensureOk(json, want ? '收藏歌曲' : '取消收藏');
+      var ids = await fetchLikedIdsFresh();
+      var isLiked = ids.indexOf(id) >= 0;
+      if (isLiked !== want) {
+        throw new Error('网易云没有确认写入成功，请稍后重试');
+      }
+      return { changed: true, song: song };
+    });
+  }
+
+  async function addSongToPlaylist(playlistId, song) {
+    await ensureSession();
+    return await enqueueMutation(async function () {
+      var pid = asText(playlistId);
+      var id = asInt(song && song.id);
+      if (!pid) throw new Error('缺少歌单 id');
+      if (!id) throw new Error('缺少歌曲 id');
+      var target = await assertWritablePlaylist(pid);
+      var before = await fetchPlaylistTrackIds(pid);
+      if (before.ids.indexOf(id) >= 0) return { changed: false, song: song };
+      var json = await eapi('/api/playlist/manipulate/tracks', {
+        op: 'add',
+        pid: pid,
+        trackIds: JSON.stringify([id]),
+        imme: 'true',
+      });
+      ensureOk(json, '添加歌曲到歌单');
+      var after = await fetchPlaylistTrackIds(pid);
+      if (after.ids.indexOf(id) < 0) {
+        throw new Error('网易云没有确认写入成功，请稍后重试');
+      }
+      target.trackCount = asInt(target.trackCount) + 1;
+      host.storage.set(PLAYLISTS_KEY, await ensurePlaylistCache());
+      return { changed: true, song: song };
+    });
+  }
+
+  async function removeSongFromPlaylist(playlistId, song) {
+    await ensureSession();
+    await enqueueMutation(async function () {
+      var pid = asText(playlistId);
+      var id = asInt(song && song.id);
+      if (!pid) throw new Error('缺少歌单 id');
+      if (!id) throw new Error('缺少歌曲 id');
+      var target = await assertWritablePlaylist(pid);
+      var json = await eapi('/api/playlist/manipulate/tracks', {
+        op: 'del',
+        pid: pid,
+        trackIds: JSON.stringify([id]),
+        imme: 'true',
+      });
+      ensureOk(json, '从歌单移除歌曲');
+      var after = await fetchPlaylistTrackIds(pid);
+      if (after.ids.indexOf(id) >= 0) {
+        throw new Error('网易云没有确认写入成功，请稍后重试');
+      }
+      target.trackCount = Math.max(0, asInt(target.trackCount) - 1);
+      host.storage.set(PLAYLISTS_KEY, await ensurePlaylistCache());
+    });
+    return null;
+  }
+
+  function cleanPlaylistName(name) {
+    var raw = asText(name).replace(/[\u0000-\u001f\u007f]/g, '');
+    if (!raw) throw new Error('歌单名不能为空');
+    if (raw.length > 40) throw new Error('歌单名最多 40 个字');
+    return raw;
+  }
+
+  async function createPlaylist(name) {
+    await ensureSession();
+    return await enqueueMutation(async function () {
+      var clean = cleanPlaylistName(name);
+      var json = await eapi('/api/playlist/create', {
+        name: clean,
+        privacy: '0',
+        type: 'NORMAL',
+      });
+      ensureOk(json, '创建歌单');
+      var id =
+        json.id != null
+          ? asText(json.id)
+          : json.playlist && json.playlist.id != null
+            ? asText(json.playlist.id)
+            : '';
+      if (!id) throw new Error('网易云没有返回新歌单 id');
+      await fetchUserPlaylists();
+      return {
+        id: id,
+        name: clean,
+        trackCount: 0,
+        isOwn: true,
+        isLiked: false,
+        data: { specialType: 0, subscribed: false },
+      };
+    });
+  }
+
+  async function deletePlaylist(playlistId) {
+    await ensureSession();
+    await enqueueMutation(async function () {
+      var pid = asText(playlistId);
+      if (!pid) throw new Error('缺少歌单 id');
+      await assertWritablePlaylist(pid);
+      var json = await eapi('/api/playlist/remove', { ids: '[' + pid + ']' });
+      ensureOk(json, '删除歌单');
+      var cache = await fetchUserPlaylists();
+      for (var i = 0; i < cache.items.length; i++) {
+        if (String(cache.items[i].id) === pid) {
+          throw new Error('网易云没有确认删除成功，请稍后重试');
+        }
+      }
+    });
+    return null;
+  }
+
+  // ---------- 注册 ----------
+
+  host.sources.register({
+    id: SOURCE_ID,
+    capabilities: {
+      'search@1': {
+        searchSongs: searchSongs,
+        searchPlaylists: searchPlaylists,
+        getPlaylistTracks: getPublicPlaylistTracks,
+      },
+      'playback.audio@1': {
+        qualities: ['standard', 'high', 'lossless'],
+        foreignSongs: false,
+        timeoutMs: 45000,
+        getAudioSource: getAudioSource,
+      },
+      'lyrics@1': { getLyrics: getLyrics },
+      'auth@1': {
+        getLoginMethods: getLoginMethods,
+        createQrLogin: createQrLogin,
+        pollQrLogin: pollQrLogin,
+        cancelLogin: cancelLogin,
+        webLogin: webLogin,
+        restoreSession: restoreSession,
+        refreshSession: refreshSession,
+        logout: logout,
+      },
+      'library@1': {
+        getUserPlaylists: getUserPlaylists,
+        getPlaylistTracks: getPlaylistTracks,
+        getLikedSongs: getLikedSongs,
+      },
+      'recommendations@1': {
+        getDailySongs: getDailySongs,
+        getFmChannels: getFmChannels,
+        getRecommendationEntries: getRecommendationEntries,
+        getFmOptions: getFmOptions,
+        getFmTracks: getFmTracks,
+        reportFmFeedback: reportFmFeedback,
+        reportDailyFeedback: reportDailyFeedback,
+      },
+      'mutations@1': {
+        likeSong: likeSong,
+        addSongToPlaylist: addSongToPlaylist,
+        removeSongFromPlaylist: removeSongFromPlaylist,
+        createPlaylist: createPlaylist,
+        deletePlaylist: deletePlaylist,
+      },
+    },
+  });
+
+  return {
+    dispose: function () {
+      sessionCache = null;
+    },
+  };
+};

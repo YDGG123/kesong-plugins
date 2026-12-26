@@ -12,6 +12,7 @@ module.exports.activate = function (host) {
   var REFERER = 'https://y.qq.com/';
   var GUID = '10000';
   var SEARCH = 'https://c.y.qq.com/soso/fcgi-bin/search_cp';
+  var CDINFO = 'https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg';
   var VKEY = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
   var MUSICU = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
   var MUSICS = 'https://u.y.qq.com/cgi-bin/musics.fcg';
@@ -110,6 +111,19 @@ module.exports.activate = function (host) {
       if (text) return text;
     }
     return '';
+  }
+
+  function plainText(v) {
+    var text = v == null ? '' : String(v);
+    text = text.replace(/<[^>]*>/g, '');
+    text = text
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/g, "'");
+    return text.replace(/\s+/g, ' ').trim();
   }
 
   function httpsImage(url) {
@@ -2976,6 +2990,126 @@ module.exports.activate = function (host) {
     return { items: items, total: total, hasMore: items.length >= pageSize };
   }
 
+  function toPlaylist(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var id = asText(raw.dissid || raw.dissid2 || raw.tid || raw.id);
+    if (!id) return null;
+    var name = plainText(raw.dissname || raw.name || raw.title);
+    if (!name) return null;
+    var creator = plainText(
+      raw.nickname ||
+      (raw.creator && (raw.creator.nickname || raw.creator.name)) ||
+      raw.creatorName
+    );
+    var cover = httpsImage(raw.logo || raw.cover || raw.coverUrl);
+    var trackCount = asInt(raw.songnum != null ? raw.songnum : raw.trackCount);
+    var playCount = asInt(
+      raw.listennum != null ? raw.listennum : (raw.playCount != null ? raw.playCount : raw.listen_num)
+    );
+    var description = plainText(raw.description || raw.desc || raw.subhead || '');
+    if (description.length > 300) description = description.slice(0, 300);
+    return {
+      id: id,
+      name: name,
+      coverUrl: cover || '',
+      creator: creator,
+      trackCount: trackCount,
+      playCount: playCount,
+      description: description,
+      data: { dissid: id },
+    };
+  }
+
+  async function searchPlaylists(keyword, page, pageSize) {
+    var kw = asText(keyword);
+    if (!kw) return pageOf([], 0, false);
+    var p = clampInt(page, 1, 100000, 1);
+    var size = clampInt(pageSize, 1, 50, 20);
+    var searchid = String(Date.now()) + String(Math.floor(Math.random() * 1e9));
+    var data = await callMusicu('music.search.SearchCgiService', 'DoSearchForQQMusicMobile', {
+      searchid: searchid,
+      query: kw,
+      search_type: 3,
+      num_per_page: size,
+      page_num: p,
+      highlight: 0,
+      grp: 1,
+    }, null);
+    var body = data && data.body && typeof data.body === 'object' ? data.body : {};
+    var list = Array.isArray(body.item_songlist) ? body.item_songlist : [];
+    var items = [];
+    for (var i = 0; i < list.length; i++) {
+      var dto = toPlaylist(list[i]);
+      if (dto) items.push(dto);
+    }
+    var offset = (p - 1) * size;
+    var total = Math.max(asInt(body.totalnum), offset + items.length);
+    if (!total) total = items.length;
+    return { items: items, total: total, hasMore: items.length > 0 && (list.length >= size || offset + items.length < total) };
+  }
+
+  // 公开歌单取曲：匿名读取歌单详情，不依赖当前登录账号。
+  async function getPublicPlaylistTracks(playlist, page, pageSize) {
+    var raw = playlist && typeof playlist === 'object' ? playlist : {};
+    var pid = raw.id != null
+      ? asText(raw.id)
+      : (typeof playlist === 'string' || typeof playlist === 'number' ? asText(playlist) : '');
+    if (!pid || !/^\d+$/.test(pid)) throw new Error('缺少歌单 id');
+    var res = await host.net.fetch(CDINFO, {
+      query: {
+        disstid: pid, type: '1', json: '1', utf8: '1', onlysong: '0', format: 'json'
+      },
+      headers: { 'User-Agent': UA, 'Referer': 'https://y.qq.com/n/ryqq/playlist/' + pid },
+      timeout: 20000, cookies: false
+    });
+    if (!res.ok) throw host.sources.error('network', 'QQ 音乐歌单读取失败（HTTP ' + res.status + '）');
+    var body = await res.json();
+    if (!body || typeof body !== 'object') throw host.sources.error('parse', 'QQ 音乐歌单返回格式异常');
+    var code = asInt(body.code);
+    var cd = body.cdlist && Array.isArray(body.cdlist) ? body.cdlist[0] : null;
+    if (code !== 0 || !cd) {
+      throw host.sources.error('not-found', 'QQ 音乐没有找到这个歌单');
+    }
+    var rows = Array.isArray(cd.songlist) ? cd.songlist : [];
+    var total = asInt(cd.songnum);
+    if (!total) total = rows.length;
+    var p = clampInt(page, 1, 100000, 1);
+    var size = clampInt(pageSize, 1, 300, 300);
+    var start = (p - 1) * size;
+    var slice = rows.slice(start, start + size);
+    var items = [];
+    for (var i = 0; i < slice.length; i++) {
+      var raw = slice[i];
+      if (!raw || typeof raw !== 'object') continue;
+      var row = Object.assign({}, raw);
+      row.name = plainText(raw.name != null ? raw.name : (raw.title != null ? raw.title : raw.songname));
+      row.title = row.name;
+      row.songname = row.name;
+      if (Array.isArray(raw.singer)) {
+        row.singer = raw.singer.map(function (s) {
+          if (s && typeof s === 'object') {
+            var copy = Object.assign({}, s);
+            copy.name = plainText(s.name);
+            return copy;
+          }
+          return typeof s === 'string' ? plainText(s) : s;
+        });
+      }
+      if (raw.album && typeof raw.album === 'object') {
+        var album = Object.assign({}, raw.album);
+        album.name = plainText(raw.album.name != null ? raw.album.name : raw.album.title);
+        row.album = album;
+      }
+      var song = songFromPlaylistRow(row);
+      if (song) {
+        song.title = plainText(song.title);
+        if (song.data) song.data.qqSongName = song.title;
+        items.push(song);
+      }
+    }
+    return pageOf(items, total, start + slice.length < total);
+  }
+
   async function fetchVkey(ref, filename, bitrate, format) {
     var session = sessionCache;
     var authenticated = !!(session && session.credential && asText(session.credential.musickey));
@@ -3118,7 +3252,11 @@ module.exports.activate = function (host) {
   host.sources.register({
     id: SOURCE_ID,
     capabilities: {
-      'search@1': { searchSongs: searchSongs },
+      'search@1': {
+        searchSongs: searchSongs,
+        searchPlaylists: searchPlaylists,
+        getPlaylistTracks: getPublicPlaylistTracks
+      },
       'playback.audio@1': {
         qualities: ['standard', 'high', 'lossless'],
         foreignSongs: false,

@@ -4,18 +4,18 @@
   "plugins": [
     {
       "id": "kesong-qq",
-      "version": "1.4.3",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.8/kesong-qq-1.4.3.mplugin",
-      "sha256": "c5235552e35302e70cd52ba75a9777deae58e9df2b4f1dfe55b279579c727c16",
+      "version": "1.4.4",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-qq-1.4.4.mplugin",
+      "sha256": "79657a1ef495e143edf3d50ce9e2361ad19bfe15c0cf694d93a9a20e3bc1ad27",
       "name": "QQ 音乐",
       "author": "可颂",
-      "description": "搜索、vkey 取流、歌词与 QQ 音乐账号（微信扫码 / 手机 QQ 扫码 / QQ 音乐 App 扫码 / 手机号验证码登录、歌单、喜欢、每日推荐、猜你喜欢（听歌模式与音乐风格）、会员、不喜欢同步与云端写入）。"
+      "description": "搜索（歌曲与歌单）、vkey 取流、歌词与 QQ 音乐账号（微信扫码 / 手机 QQ 扫码 / QQ 音乐 App 扫码 / 手机号验证码登录、歌单、喜欢、每日推荐、猜你喜欢（听歌模式与音乐风格）、会员、不喜欢同步与云端写入）。"
     },
     {
       "id": "kesong-vkeys",
       "version": "1.0.2",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.7/kesong-vkeys-1.0.2.mplugin",
-      "sha256": "cc125bb49c3839d562c0bc9d950057cdb2660181ff0fa26f42397c6203f99523",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-vkeys-1.0.2.mplugin",
+      "sha256": "07c59d1faa03b80fbbf0d526f7d6a6ab7228d635ab3c7112b230201de0f141ee",
       "name": "vkeys 音源",
       "author": "可颂",
       "description": "QQ 音乐的社区备用音源解析器。"
@@ -23,8 +23,8 @@
     {
       "id": "kesong-jbsou",
       "version": "1.0.2",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.7/kesong-jbsou-1.0.2.mplugin",
-      "sha256": "88ea3e3086f0c2badab15c4eb7471592f39b58c3d74c08126ac2e4a9e5db666f",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-jbsou-1.0.2.mplugin",
+      "sha256": "a3ab0f0c2f8c7c6e3f3e7539b42a254dafa4bb08a330c9a1f10836f1a8ec635b",
       "name": "煎饼搜补源",
       "author": "可颂",
       "description": "QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源解析器。"
@@ -32,8 +32,8 @@
     {
       "id": "kesong-buguyy",
       "version": "1.0.2",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.7/kesong-buguyy-1.0.2.mplugin",
-      "sha256": "c1169a722f98fa6c86cf42e127513c292392a73d978b52517a248630d28da2cd",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-buguyy-1.0.2.mplugin",
+      "sha256": "dc373cd89a55667ee164471e7ddca6b760e83d56bcd1e9565ab05afbc7cbddfe",
       "name": "布谷补源",
       "author": "可颂",
       "description": "QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源解析器。"
@@ -41,20 +41,29 @@
     {
       "id": "kesong-mitu",
       "version": "1.0.3",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.7/kesong-mitu-1.0.3.mplugin",
-      "sha256": "4417cc4815fe94012a173e1a7e91754353783593d82d03a073fef33a95b0317d",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-mitu-1.0.3.mplugin",
+      "sha256": "bc060f66f49785b07343ea3e75600fca2f22d71d8d81e523db84d4602e86fcd5",
       "name": "米兔补源",
       "author": "可颂",
       "description": "QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源解析器。"
     },
     {
       "id": "kesong-kugou",
-      "version": "1.1.3",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.0/kesong-kugou-1.1.3.mplugin",
-      "sha256": "db90d60eea0b3f352526ef82b6fa27f21e425c3288fa1d1fd288aefed7cb30a9",
+      "version": "1.2.0",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-kugou-1.2.0.mplugin",
+      "sha256": "90d9d3a786df0f8535268a3c182c6ec97d7e0f76d58a2a7bcc894a8e584479c5",
       "name": "酷狗音乐",
       "author": "可颂",
-      "description": "搜索、取流、歌词、账号歌单、每日推荐与私人 FM。"
+      "description": "搜索（歌曲与歌单）、取流、歌词、账号歌单、每日推荐与私人 FM。"
+    },
+    {
+      "id": "kesong-netease",
+      "version": "0.4.0",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-netease-0.4.0.mplugin",
+      "sha256": "696fc136551fed0d011ac26fc45315d0e2a35ebb9142ff934751664111de13ec",
+      "name": "网易云音乐",
+      "author": "可颂",
+      "description": "扫码 / 网页登录、搜索（歌曲与歌单）、取流、歌词、账号歌单、每日推荐、私人漫游（听歌模式与场景）、喜欢与歌单写入、私人漫游与每日推荐反馈。"
     }
   ]
 }

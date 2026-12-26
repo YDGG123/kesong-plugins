@@ -1,6 +1,6 @@
 'use strict';
 
-// 可颂官方插件：酷狗音乐（搜索 / 取流 / 歌词 / 账号资料库 / 每日推荐与私人 FM / 云端写入）。
+// 可颂官方插件：酷狗音乐（搜索歌曲与歌单 / 公开歌单 / 取流 / 歌词 / 账号资料库 / 每日推荐与私人 FM / 云端写入）。
 module.exports.activate = function (host) {
   var SOURCE_ID = 'kugou';
   var APP_ID = 3116;
@@ -12,6 +12,7 @@ module.exports.activate = function (host) {
   var UA_PLAY = 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi';
   var GW = 'https://gateway.kugou.com';
   var SEARCH = 'https://complexsearch.kugou.com/v2/search/song';
+  var SPECIAL_SEARCH = 'https://complexsearch.kugou.com/v1/search/special';
   var TRACKER = 'https://trackercdn.kugou.com/i/v2/';
   var SONG_INFO = 'https://m.kugou.com/app/i/getSongInfo.php';
   var LYRIC_SEARCH = 'https://krcs.kugou.com/search';
@@ -50,6 +51,19 @@ module.exports.activate = function (host) {
 
   function asText(v) {
     return String(v == null ? '' : v).trim();
+  }
+
+  function plainText(v) {
+    return asText(v)
+      .replace(/<[^>]*>/g, '')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
   }
 
   function firstText(list) {
@@ -1431,6 +1445,116 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
     return song;
   }
 
+  // ---------- 搜索歌单 / 公开歌单 ----------
+
+  function playlistCover(url) {
+    var raw = asText(url);
+    if (!raw) return '';
+    var clean = safeUrl(raw).replace(/\/150\//, '/400/');
+    return /^https?:\/\//.test(clean) ? clean : '';
+  }
+
+  function playlistFromSearchItem(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var gid = firstText([raw.gid, raw.global_collection_id]);
+    var specialNum = firstPositiveInt([raw.specialid, raw.specialId]);
+    var specialid = specialNum ? String(specialNum) : '';
+    var id = gid || specialid;
+    var name = plainText(firstText([raw.specialname, raw.special_name, raw.name]));
+    if (!id || !name) return null;
+    var cover = playlistCover(firstText([raw.img, raw.cover, raw.pic]));
+    var creator = plainText(firstText([raw.nickname, raw.creator_name, raw.creator, raw.nick_name]));
+    var description = plainText(firstText([raw.intro, raw.description, raw.desc]));
+    if (description.length > 300) description = description.slice(0, 300);
+    var trackCount = asInt(firstText([raw.song_count, raw.songcount, raw.track_count, raw.count]));
+    var playCount = asInt(firstText([
+      raw.total_play_count, raw.totalplaycount, raw.play_count, raw.playcount
+    ]));
+    return {
+      id: id,
+      name: name,
+      coverUrl: cover,
+      creator: creator,
+      trackCount: trackCount,
+      playCount: playCount,
+      description: description,
+      data: { gid: gid, specialid: specialNum }
+    };
+  }
+
+  async function searchPlaylists(keyword, page, pageSize) {
+    var kw = asText(keyword);
+    if (!kw) return { items: [], total: 0, hasMore: false };
+    var p = page && page > 0 ? Math.trunc(page) : 1;
+    var size = pageSize && pageSize > 0 ? Math.min(Math.trunc(pageSize), 50) : 20;
+    var dev = await loadDevice();
+    var params = extend(await baseParams(dev), {
+      keyword: kw, page: p, pagesize: size,
+      platform: 'AndroidFilter', iscollection: 1, albumhide: 0, nocollect: 0,
+      iscorrection: 1, area_code: 1, dopicfull: 1
+    });
+    var body = await getSigned(SPECIAL_SEARCH, params, null, UA_PLAY, 12000, '酷狗歌单搜索');
+    if (!body || body.status !== 1 || !body.data) {
+      throw new Error('酷狗歌单搜索失败（' + (body && body.error_code != null ? body.error_code : '未知错误') + '）');
+    }
+    var lists = Array.isArray(body.data.lists) ? body.data.lists : [];
+    var items = [];
+    for (var i = 0; i < lists.length; i++) {
+      var item = playlistFromSearchItem(lists[i]);
+      if (item) items.push(item);
+    }
+    var offset = (p - 1) * size;
+    var total = asInt(body.data.total);
+    if (!total) total = offset + items.length;
+    return {
+      items: items,
+      total: total,
+      hasMore: items.length > 0 && (offset + items.length) < total
+    };
+  }
+
+  // 公开歌单取曲：不要求登录，用搜索结果带回的 gid 直接读公开歌单歌曲。
+  async function getPublicPlaylistTracks(playlist, page, pageSize) {
+    var raw = playlist && typeof playlist === 'object' ? playlist : {};
+    var extra = raw.data && typeof raw.data === 'object' ? raw.data : {};
+    var gid = firstText([extra.gid, extra.global_collection_id]);
+    if (!gid && typeof playlist === 'string') gid = asText(playlist);
+    if (!gid && /^collection_/.test(asText(raw.id))) gid = asText(raw.id);
+    if (!gid) throw new Error('缺少歌单 id');
+    var p = page && page > 0 ? Math.trunc(page) : 1;
+    var size = pageSize && pageSize > 0 ? Math.min(Math.trunc(pageSize), 300) : 300;
+    var dev = await loadDevice();
+    var params = extend(await baseParams(dev), {
+      area_code: 1, begin_idx: (p - 1) * size, plat: 1, type: 1, mode: 1,
+      personal_switch: 1, extend_fields: 'abtags,hot_cmt,popularization',
+      pagesize: size, global_collection_id: gid
+    });
+    var json = await getSigned(
+      GW + '/pubsongs/v2/get_other_list_file_nofilt',
+      params, null, UA_ANDROID, 15000, '酷狗公开歌单歌曲'
+    );
+    if (!json || typeof json !== 'object' ||
+        (json.error_code != null && asInt(json.error_code) !== 0) ||
+        (json.status != null && json.status !== 1)) {
+      throw host.sources.error('not-found', '酷狗音乐没有找到这个歌单');
+    }
+    var data = json.data && typeof json.data === 'object' ? json.data : null;
+    if (!data) throw host.sources.error('not-found', '酷狗音乐没有找到这个歌单');
+    var info = data.list_info && typeof data.list_info === 'object' ? data.list_info : null;
+    var rows = Array.isArray(data.songs) ? data.songs : (Array.isArray(data.info) ? data.info : []);
+    if (!rows.length && !info) throw host.sources.error('not-found', '酷狗音乐没有找到这个歌单');
+    var items = [];
+    for (var i = 0; i < rows.length; i++) {
+      var song = songFromRow(rows[i]);
+      if (song) items.push(song);
+    }
+    var total = firstPositiveInt([data.count, info && info.count, info && info.song_count]);
+    var offset = (p - 1) * size;
+    if (!total) total = offset + rows.length;
+    var hasMore = rows.length > 0 && (offset + rows.length) < total;
+    return pageOf(items, total, hasMore);
+  }
+
   // ---------- 通用行 / 推荐行 → Song DTO ----------
 
   function scanImage(node, depth) {
@@ -1530,7 +1654,7 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
       vip: asInt(raw.privilege) === 10 || payType > 0 || payType === 3,
       data: data
     };
-    var album = firstText([raw.album_name, raw.albumname, raw.AlbumName, albumInfo.album_name]);
+    var album = firstText([raw.album_name, raw.albumname, raw.AlbumName, albumInfo.album_name, raw.remark]);
     if (album) song.album = { name: album };
     if (cover) song.coverUrl = cover;
     if (dms) song.durationMs = dms;
@@ -2799,7 +2923,11 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
   host.sources.register({
     id: SOURCE_ID,
     capabilities: {
-      'search@1': { searchSongs: searchSongs },
+      'search@1': {
+        searchSongs: searchSongs,
+        searchPlaylists: searchPlaylists,
+        getPlaylistTracks: getPublicPlaylistTracks
+      },
       'playback.audio@1': {
         qualities: ['standard', 'high', 'lossless'],
         foreignSongs: false,

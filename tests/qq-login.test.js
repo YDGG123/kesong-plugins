@@ -175,6 +175,10 @@ function makeHarness(options = {}) {
     dislikePages: [],
     dislikeWrite: { Retcode: 0 },
     dislikeEnvelopeError: null,
+    playlistSearchPages: [],
+    playlistSearchErrorCode: null,
+    cdinfo: {},
+    cdinfoError: null,
   };
 
   const host = {
@@ -186,6 +190,12 @@ function makeHarness(options = {}) {
         const urlText = String(url);
         const isSignedFeedback = urlText.includes('musics.fcg?') && body &&
           body.req_0 && body.req_0.module === 'music.feedback.FeedbackBlack';
+        if (urlText.includes('fcg_ucc_getcdinfo_byids_cp.fcg')) {
+          if (replies.cdinfoError) throw replies.cdinfoError;
+          const disstid = String((options.query && options.query.disstid) || '');
+          const entry = replies.cdinfo[disstid] || { code: -1, cdnum: 0, cdlist: [] };
+          return response(200, entry);
+        }
         if (!urlText.includes('musicu.fcg') && !isSignedFeedback) {
           throw new Error('unexpected network request: ' + url);
         }
@@ -204,6 +214,15 @@ function makeHarness(options = {}) {
         }
         if (req.module === 'userInfo.VipQueryServer') {
           return response(200, { code: 0, req_0: replies.vip.item });
+        }
+        if (req.module === 'music.search.SearchCgiService' && req.method === 'DoSearchForQQMusicMobile') {
+          if (replies.playlistSearchErrorCode != null) {
+            return response(200, { code: 0, req_0: { code: replies.playlistSearchErrorCode, data: null } });
+          }
+          const data = replies.playlistSearchPages.length
+            ? replies.playlistSearchPages.shift()
+            : { body: { item_songlist: [], totalnum: 0 } };
+          return response(200, { code: 0, req_0: { code: 0, data } });
         }
         if (replies.recommendErrorCode != null) {
           return response(200, { code: 0, req_0: { code: replies.recommendErrorCode, data: null } });
@@ -361,6 +380,7 @@ function makeHarness(options = {}) {
   new Function('module', 'exports', 'host', pluginCode)(moduleObj, moduleObj.exports, host);
   moduleObj.exports.activate(host);
   const auth = host.sources.registered.capabilities['auth@1'];
+  const search = host.sources.registered.capabilities['search@1'];
   const recs = host.sources.registered.capabilities['recommendations@1'];
   const mut = host.sources.registered.capabilities['mutations@1'];
   function pushWsMessage(bytes, opts = {}) {
@@ -381,7 +401,7 @@ function makeHarness(options = {}) {
     return ids.length ? wsEvents.connections.get(ids[ids.length - 1]) : null;
   }
   return {
-    host, storage, secrets, requests, replies, auth, recs, mut,
+    host, storage, secrets, requests, replies, auth, search, recs, mut,
     wsEvents, wsConfig, pushWsMessage, activeWsEntry,
   };
 }
@@ -1085,4 +1105,161 @@ test('歌曲 DTO 带 dislikeRef：播放/DTO 数据里保留官方数字歌曲 I
   const page = await h.recs.getFmTracks('guess');
   assert.equal(page.items[0].data.qqSongId, 106585340);
   assert.equal(page.items[0].data.dislikeRef, '106585340');
+});
+
+
+// ---------- 搜索歌单 / 公开歌单取曲（M113） ----------
+
+test('QQ 歌单搜索：search_type=3、去 HTML 标签与实体、分页、空词不请求与字段兜底', async () => {
+  const h = makeHarness();
+  h.replies.playlistSearchPages = [
+    {
+      body: {
+        totalnum: 87,
+        item_songlist: [
+          {
+            dissid: '7039749142',
+            dissname: '百听不厌的<em>周杰伦</em>',
+            logo: 'http://qpic.y.qq.com/music_cover/a.jpg?n=1',
+            nickname: '今晚月色很美',
+            songnum: 99,
+            listennum: 423167894,
+            description: '99首&nbsp; 精选 &amp; &lt;经典&gt;',
+            uin: 123,
+          },
+          {
+            dissid: 555,
+            dissname: '缺字段歌单',
+            logo: '',
+            nickname: '',
+            songnum: '8',
+            listennum: null,
+            description: '',
+          },
+          { dissid: '', dissname: '缺 id 跳过' },
+        ],
+      },
+    },
+    { body: { item_songlist: [{ dissid: '600', dissname: '第二页' }] } },
+  ];
+  const res = await h.search.searchPlaylists('周杰伦', 1, 20);
+  const request = h.requests.find((r) => r.body && r.body.req_0 &&
+    r.body.req_0.module === 'music.search.SearchCgiService');
+  assert.ok(request, '应请求 musicu 搜索模块');
+  assert.equal(request.body.req_0.method, 'DoSearchForQQMusicMobile');
+  assert.equal(request.body.req_0.param.query, '周杰伦');
+  assert.equal(request.body.req_0.param.search_type, 3);
+  assert.equal(request.body.req_0.param.num_per_page, 20);
+  assert.equal(request.body.req_0.param.page_num, 1);
+  assert.equal(request.body.req_0.param.highlight, 0);
+  assert.equal(res.total, 87);
+  assert.equal(res.hasMore, true);
+  assert.equal(res.items.length, 2);
+  const first = res.items[0];
+  assert.equal(first.id, '7039749142');
+  assert.equal(first.name, '百听不厌的周杰伦');
+  assert.equal(first.coverUrl, 'https://qpic.y.qq.com/music_cover/a.jpg?n=1');
+  assert.equal(first.creator, '今晚月色很美');
+  assert.equal(first.trackCount, 99);
+  assert.equal(first.playCount, 423167894);
+  assert.equal(first.description, '99首 精选 & <经典>');
+  assert.deepEqual(first.data, { dissid: '7039749142' });
+  const second = res.items[1];
+  assert.equal(second.id, '555');
+  assert.equal(second.coverUrl, '');
+  assert.equal(second.creator, '');
+  assert.equal(second.trackCount, 8);
+  assert.equal(second.playCount, 0);
+
+  // 第二页：totalnum 缺失时退化为已加载条数，满页仍认为可能还有下一页
+  const page2 = await h.search.searchPlaylists('周杰伦', 2, 20);
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.total, 21);
+  assert.equal(page2.hasMore, false);
+
+  const before = h.requests.length;
+  const empty = await h.search.searchPlaylists('  ', 1, 20);
+  assert.deepEqual(empty, { items: [], total: 0, hasMore: false });
+  assert.equal(h.requests.length, before, '空关键词不发请求');
+
+  // 用 musicu 返回 code=非 0 模拟接口错误
+  const err = makeHarness();
+  err.replies.playlistSearchErrorCode = -1;
+  await assert.rejects(
+    () => err.search.searchPlaylists('x', 1, 20),
+    (e) => /QQ 音乐接口返回失败/.test(e.message),
+  );
+});
+
+test('QQ 公开歌单取曲：匿名 GET 歌单详情、分页切片、HTML 清洗、不存在/缺 id/HTTP 失败', async () => {
+  const songs = [];
+  for (let i = 1; i <= 3; i++) {
+    songs.push({
+      id: 900000 + i,
+      mid: 'mid' + i,
+      name: '<em>歌曲</em>' + i,
+      title: '歌曲' + i,
+      singer: [{ mid: 's' + i, name: '歌手' + i }],
+      album: { mid: 'a' + i, name: '专辑' + i },
+      interval: 200 + i,
+      pay: { payplay: i === 2 ? 1 : 0 },
+    });
+  }
+  const h = makeHarness();
+  h.replies.cdinfo = {
+    '7039749142': {
+      code: 0,
+      cdnum: 1,
+      cdlist: [
+        {
+          disstid: '7039749142',
+          dissname: '百听不厌的周杰伦',
+          songnum: 3,
+          songlist: songs,
+        },
+      ],
+    },
+    '999': { code: 0, cdlist: [{ disstid: '999', songnum: 0, songlist: [] }] },
+  };
+  const playlist = { id: '7039749142', name: '百听不厌的周杰伦' };
+  const page1 = await h.search.getPlaylistTracks(playlist, 1, 2);
+  const cdRequest = h.requests.find((r) => String(r.url).includes('fcg_ucc_getcdinfo_byids_cp.fcg'));
+  assert.ok(cdRequest, '应请求公开歌单详情接口');
+  assert.equal(cdRequest.options.query.disstid, '7039749142');
+  assert.equal(cdRequest.options.query.type, '1');
+  assert.equal(cdRequest.options.query.onlysong, '0');
+  assert.equal(cdRequest.options.cookies, false);
+  assert.equal(cdRequest.options.headers.Referer, 'https://y.qq.com/n/ryqq/playlist/7039749142');
+  assert.equal(page1.total, 3);
+  assert.equal(page1.items.length, 2);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.items[0].title, '歌曲1');
+  assert.equal(page1.items[1].vip, true, 'payplay=1 映射为 VIP');
+  assert.equal(page1.items[1].id, 'mid2');
+
+  const page2 = await h.search.getPlaylistTracks(playlist, 2, 2);
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.items[0].title, '歌曲3');
+  assert.equal(page2.hasMore, false);
+
+  const empty = await h.search.getPlaylistTracks({ id: '999' }, 1, 20);
+  assert.equal(empty.items.length, 0);
+  assert.equal(empty.total, 0);
+  assert.equal(empty.hasMore, false);
+
+  // 不存在歌单：code -1 / cdlist 空 → not-found
+  await assert.rejects(
+    () => h.search.getPlaylistTracks({ id: '404' }, 1, 20),
+    (e) => e.code === 'not-found',
+  );
+  await assert.rejects(() => h.search.getPlaylistTracks({}, 1, 20), /缺少歌单 id/);
+  await assert.rejects(() => h.search.getPlaylistTracks({ id: 'abc' }, 1, 20), /缺少歌单 id/);
+
+  // 网络异常抛出
+  const failing = makeHarness();
+  failing.replies.cdinfoError = new Error('网络断了');
+  await assert.rejects(
+    () => failing.search.getPlaylistTracks({ id: '7039749142' }, 1, 20),
+    /网络断了/,
+  );
 });

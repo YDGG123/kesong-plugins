@@ -55,6 +55,61 @@ function loadPlugin() {
     riskSubmit: { status: 1 },
     verify: { status: 1, data: { token: 'token-after-sms', userid: '4242', nickname: '测试用户' } },
     verifySeq: [],
+    playlistSearch: {
+      status: 1,
+      data: {
+        total: 25,
+        lists: [
+          {
+            specialid: 7754547,
+            gid: 'collection_3_1128200327_24_0',
+            specialname: '<em>旅行</em>歌单',
+            song_count: 116,
+            img: 'http://c1.kgimg.com/custom/150/app/cover.jpg',
+            intro: '<b>A&amp;B</b> 旅行的意义',
+            nickname: '夜里的神',
+            play_count: '24250',
+            total_play_count: '17209886',
+          },
+          { specialid: 0, gid: '', specialname: '缺少 id 的脏数据' },
+          {
+            specialid: 2,
+            gid: 'collection_3_2_3_0',
+            specialname: '第二个歌单',
+            song_count: 8,
+            img: 'https://imge.kugou.com/soft/collection/150/app/cover2.jpg',
+            intro: '',
+            nickname: '小酷',
+            play_count: '10',
+            total_play_count: '',
+          },
+        ],
+      },
+    },
+    publicPlaylist: {
+      error_code: 0,
+      errmsg: '',
+      data: {
+        count: 12,
+        list_info: { count: 12, name: '旅行歌单', intro: '公开简介' },
+        songs: [
+          {
+            hash: '8CE80CF10A01F37354D63E49C1B60B60',
+            mixsongid: 436369982,
+            audio_id: 186044855,
+            name: '赵雷 - 我记得',
+            singerinfo: [{ name: '赵雷' }],
+            remark: '署前街少年',
+            timelen: 329926,
+            privilege: 10,
+            trans_param: {
+              union_cover: 'http://imge.kugou.com/stdmusic/{size}/cover.jpg',
+            },
+          },
+          { hash: '', name: '没有 hash 的占位行' },
+        ],
+      },
+    },
   };
   let lastRegisterPayload = replies.register;
   const ui = {
@@ -100,6 +155,12 @@ function loadPlugin() {
         }
         if (String(url).includes('/v5/login_by_token')) {
           return response({ status: 0, error_code: 20010 });
+        }
+        if (String(url).includes('/v1/search/special')) {
+          return response(replies.playlistSearch);
+        }
+        if (String(url).includes('/pubsongs/v2/get_other_list_file_nofilt')) {
+          return response(replies.publicPlaylist);
         }
         // 会员信息等附带请求统一返回空数据，避免测试依赖真实会员状态。
         return response({ status: 0, data: null });
@@ -160,7 +221,8 @@ function loadPlugin() {
   new Function('module', 'exports', 'host', pluginCode)(moduleObj, moduleObj.exports, host);
   moduleObj.exports.activate(host);
   const auth = host.sources.registered.capabilities['auth@1'];
-  return { auth, requests, replies, secrets, storage, ui };
+  const search = host.sources.registered.capabilities['search@1'];
+  return { auth, search, requests, replies, secrets, storage, ui };
 }
 
 test('短信验证码先注册设备指纹，再用 v8 加密接口发送', async () => {
@@ -398,4 +460,105 @@ test('短信登录 34175 但缺少账号列表时给出明确提示', async () =
     () => auth.smsLogin('13800138000', '123456'),
     (err) => /多个酷狗账号/.test(err.message) && /扫码登录/.test(err.message),
   );
+});
+
+
+test('酷狗歌单搜索：搜 /v1/search/special，清理高亮并标准化 DTO', async () => {
+  const { search, requests } = loadPlugin();
+  assert.equal(typeof search.searchPlaylists, 'function');
+  assert.equal(typeof search.getPlaylistTracks, 'function');
+
+  const result = await search.searchPlaylists('旅行', 2, 12);
+  assert.equal(requests.length, 1);
+  const req = requests[0];
+  const url = new URL(req.url);
+  assert.equal(url.hostname, 'complexsearch.kugou.com');
+  assert.equal(url.pathname, '/v1/search/special');
+  assert.equal(req.options.query.keyword, '旅行');
+  assert.equal(req.options.query.page, 2);
+  assert.equal(req.options.query.pagesize, 12);
+  assert.equal(req.options.query.platform, 'AndroidFilter');
+  assert.equal(req.options.query.iscollection, 1);
+  assert.equal(req.options.query.clientver, 11440, '歌单搜索需要概念版 11440，201 会返回 20028');
+  assert.match(String(req.options.query.signature || ''), /^[0-9a-f]{32}$/);
+  assert.equal(req.options.headers['User-Agent'], 'Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi');
+
+  assert.equal(result.total, 25);
+  assert.equal(result.hasMore, true, '第 2 页从 12 开始，2 条结果仍未到 25 条');
+  assert.equal(result.items.length, 2, '缺 id / 名字的条目应被过滤');
+  assert.deepEqual(result.items[0], {
+    id: 'collection_3_1128200327_24_0',
+    name: '旅行歌单',
+    coverUrl: 'https://c1.kgimg.com/custom/400/app/cover.jpg',
+    creator: '夜里的神',
+    trackCount: 116,
+    playCount: 17209886,
+    description: 'A&B 旅行的意义',
+    data: { gid: 'collection_3_1128200327_24_0', specialid: 7754547 },
+  });
+  assert.equal(result.items[1].coverUrl, 'https://imge.kugou.com/soft/collection/400/app/cover2.jpg');
+  assert.equal(result.items[1].description, '');
+  assert.equal(result.items[1].playCount, 10, 'total_play_count 为空时回退 play_count');
+
+  const empty = await search.searchPlaylists('   ', 1, 12);
+  assert.deepEqual(empty, { items: [], total: 0, hasMore: false });
+  assert.equal(requests.length, 1, '空关键词不发请求');
+});
+
+test('酷狗歌单搜索失败给出错误码；最后一页 hasMore 为 false', async () => {
+  const { search, replies } = loadPlugin();
+  replies.playlistSearch = { status: 1, data: { total: 1, lists: [{ gid: 'collection_1_1_1_0', specialname: '只有一页', song_count: 2, img: '', nickname: 'a', total_play_count: '3' }] } };
+  const one = await search.searchPlaylists('旅行', 1, 12);
+  assert.equal(one.total, 1);
+  assert.equal(one.hasMore, false);
+
+  replies.playlistSearch = { status: 0, error_code: 20028, data: { lists: [] } };
+  await assert.rejects(() => search.searchPlaylists('旅行', 1, 12), /20028/);
+});
+
+test('酷狗公开歌单取曲：匿名分页读取并映射曲目', async () => {
+  const { search, requests } = loadPlugin();
+  const result = await search.getPlaylistTracks(
+    { id: 'collection_3_1128200327_24_0', source: 'kugou', data: { gid: 'collection_3_1128200327_24_0' } },
+    2,
+    5,
+  );
+  assert.equal(requests.length, 1);
+  const req = requests[0];
+  assert.equal(new URL(req.url).pathname, '/pubsongs/v2/get_other_list_file_nofilt');
+  assert.equal(new URL(req.url).hostname, 'gateway.kugou.com');
+  const q = req.options.query;
+  assert.equal(q.global_collection_id, 'collection_3_1128200327_24_0');
+  assert.equal(q.begin_idx, 5);
+  assert.equal(q.pagesize, 5);
+  assert.equal(q.area_code, 1);
+  assert.equal(q.plat, 1);
+  assert.equal(q.mode, 1);
+  assert.equal('token' in q, false, '公开歌单取曲不应带账号 token');
+  assert.equal('userid' in q, false, '公开歌单取曲不应带账号 userid');
+  assert.equal(String(req.options.headers.Cookie || ''), '', '公开歌单取曲不应带登录 Cookie');
+  assert.match(String(q.signature || ''), /^[0-9a-f]{32}$/);
+
+  assert.equal(result.total, 12);
+  assert.equal(result.hasMore, true);
+  assert.equal(result.items.length, 1, '缺 hash 的占位行应被过滤');
+  const song = result.items[0];
+  assert.equal(song.id, '8ce80cf10a01f37354d63e49c1b60b60');
+  assert.equal(song.title, '我记得');
+  assert.deepEqual(song.artists, [{ name: '赵雷' }]);
+  assert.equal(song.album.name, '署前街少年');
+  assert.equal(song.durationMs, 329926);
+  assert.equal(song.coverUrl, 'https://imge.kugou.com/stdmusic/480/cover.jpg');
+  assert.equal(song.vip, true);
+  assert.equal(song.data.cloudAudioId, 436369982);
+});
+
+test('酷狗公开歌单不存在给出 not-found；缺 gid 明确报错', async () => {
+  const { search, replies } = loadPlugin();
+  replies.publicPlaylist = { error_code: 20010, errmsg: 'get other list file fail', status: 0, data: {} };
+  await assert.rejects(
+    () => search.getPlaylistTracks({ id: 'collection_9_9_9_0', data: { gid: 'collection_9_9_9_0' } }, 1, 200),
+    (err) => err.code === 'not-found' && /没有找到这个歌单/.test(err.message),
+  );
+  await assert.rejects(() => search.getPlaylistTracks({ id: 'x', data: {} }, 1, 20), /缺少歌单 id/);
 });
