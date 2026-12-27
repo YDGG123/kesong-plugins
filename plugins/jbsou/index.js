@@ -269,6 +269,9 @@ module.exports.activate = function (host) {
       bitrate = Math.round((total * 8) / seconds / 1000) * 1000;
       partial = bitrate < 40000;
     }
+    if (bitrate != null && bitrate > 0 && bitrate < 16000) {
+      throw host.sources.error('no-stream', '煎饼搜返回的是语音播报或异常片段');
+    }
     return {
       url: finalUrl,
       format: 'mp3',
@@ -278,20 +281,16 @@ module.exports.activate = function (host) {
     };
   }
 
-  async function getAudioSource(song) {
-    var source = String((song && song.source) || '').trim().toLowerCase();
-    if (SUPPORTED.indexOf(source) < 0) {
-      throw host.sources.error('invalid', '煎饼搜只支持 QQ、酷狗、酷我、网易云');
-    }
+  async function resolvePlatform(song, platform) {
     var title = String((song && song.title) || '').trim();
     if (!title) throw host.sources.error('invalid', '缺少歌曲标题');
     var artist = artistsText(song);
     var seconds = song.durationMs && song.durationMs > 0 ? song.durationMs / 1000 : 0;
     var keyword = artist ? (title + ' ' + artist) : title;
-    var found = await search(source, keyword);
+    var found = await search(platform, keyword);
     var pick = pickBest(title, artist, found.items);
     if (!pick && artist) {
-      found = await search(source, title);
+      found = await search(platform, title);
       pick = pickBest(title, artist, found.items);
     }
     if (!pick) throw host.sources.error('no-stream', '煎饼搜没找到匹配的歌曲');
@@ -308,6 +307,57 @@ module.exports.activate = function (host) {
     });
   }
 
+  // 模式 B：宿主把原曲 DTO + candidates（可为空数组）交给插件自搜；
+  // 插件跳过原曲平台，最多并发搜索两个其它平台，返回时带 viaSource 标明实际线路。
+  async function selfCrossSearch(song) {
+    var origin = String((song && song.source) || '').trim().toLowerCase();
+    var targets = [];
+    function pushTarget(raw) {
+      var source = String(raw || '').trim().toLowerCase();
+      if (SUPPORTED.indexOf(source) < 0 || source === origin) return;
+      if (targets.indexOf(source) >= 0) return;
+      targets.push(source);
+    }
+    if (Array.isArray(song && song.candidates)) {
+      for (var i = 0; i < song.candidates.length; i++) {
+        pushTarget(song.candidates[i] && song.candidates[i].source);
+      }
+    }
+    var preferred = ['netease', 'kugou', 'kuwo'];
+    for (var j = 0; j < preferred.length; j++) pushTarget(preferred[j]);
+    targets = targets.slice(0, 2);
+    if (targets.length === 0) {
+      throw host.sources.error('no-stream', '煎饼搜没有可尝试的跨平台线路');
+    }
+    await ensureCookie(false);
+    var outcomes = await Promise.all(targets.map(function (platform) {
+      return resolvePlatform(song, platform).then(function (result) {
+        if (!result || result.partial) return null;
+        result.viaSource = platform;
+        return result;
+      }).catch(function () { return null; });
+    }));
+    for (var k = 0; k < outcomes.length; k++) {
+      if (outcomes[k]) return outcomes[k];
+    }
+    throw host.sources.error(
+      'no-stream',
+      '煎饼搜跨平台没找到完整音源（已尝试 ' + targets.join('、') + '）'
+    );
+  }
+
+  async function getAudioSource(song, preference) {
+    var source = String((song && song.source) || '').trim().toLowerCase();
+    if (SUPPORTED.indexOf(source) < 0) {
+      throw host.sources.error('invalid', '煎饼搜只支持 QQ、酷狗、酷我、网易云');
+    }
+    // 模式 B：宿主自搜调用会附带 candidates 数组（可能为空）；旧宿主不会传，保持原同源行为。
+    if (song && Array.isArray(song.candidates)) {
+      return selfCrossSearch(song);
+    }
+    return resolvePlatform(song, source, preference);
+  }
+
   host.sources.register({
     id: SOURCE_ID,
     capabilities: {
@@ -315,6 +365,7 @@ module.exports.activate = function (host) {
         qualities: ['standard', 'high'],
         foreignSongs: true,
         foreignSources: ['qq', 'netease', 'kugou', 'kuwo'],
+        selfCrossSearch: true,
         timeoutMs: 45000,
         getAudioSource: getAudioSource
       }

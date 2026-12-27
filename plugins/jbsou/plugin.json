@@ -2,7 +2,7 @@
   "plugin": 1,
   "id": "kesong-jbsou",
   "name": "煎饼搜补源",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "host": ">=1.0.3 <2.0.0",
   "main": "index.js",
   "author": "可颂",

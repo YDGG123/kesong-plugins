@@ -2,6 +2,6 @@
   "algorithm": "ed25519",
   "keyId": "kesong-official-v1",
   "publicKey": "twoob0AnTI+OBr1vb/LHRNfk+HWPpJfZBhTjMp4rYHI=",
-  "signedDigest": "7a490889278274a337f64e77e946054cd28381154160754defced2066f4e7875",
-  "signature": "mzTb03xECx0sd7C4UBO5LfKIbLywU2LZpqdP/FNKzUFLsUcdqscmCUDygCTEp2uS5bst/vqxDWqpXsjUt+/YAQ=="
+  "signedDigest": "c3c89f760b56b8b0da233a5a9730ac6231956f9e0ace883af8991cd1307f21bd",
+  "signature": "WpW4xZlG8bUhwWyZHjyTcjtS6N4Iax7KYdwgRho5lYoHsXIJepmoNO4Tlkm+Cl90LZjD9i0m1Zj7n+TklsVUCw=="
 }

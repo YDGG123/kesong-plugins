@@ -93,10 +93,11 @@ const SONG = {
 
 test('煎饼搜：取访客 Cookie、POST 搜索、跟随跳转并拒绝翻唱版本', async () => {
   const plugin = loadPlugin('jbsou');
-  assert.equal(plugin.manifest.version, '1.0.2');
+  assert.equal(plugin.manifest.version, '1.0.3');
   assert.deepEqual(plugin.capability.qualities, ['standard', 'high']);
   assert.deepEqual(plugin.capability.foreignSources, ['qq', 'netease', 'kugou', 'kuwo']);
   assert.equal(plugin.capability.foreignSongs, true);
+  assert.equal(plugin.capability.selfCrossSearch, true);
   assert.ok(plugin.manifest.hosts.includes('www.jbsou.cn'));
   assert.ok(plugin.manifest.hosts.includes('*.kuwo.cn'));
 
@@ -314,6 +315,84 @@ test('米兔：组合关键词搜索、把 http 地址升级为 https 并校验�
     () => plugin.capability.getAudioSource(SONG, 'high'),
     (err) => err.code === 'no-stream' && /解析失败/.test(err.message),
   );
+});
+
+test('煎饼搜：低于 16kbps 的语音播报片段直接判失败，不当试听兜底', async () => {
+  const plugin = loadPlugin('jbsou');
+  plugin.setHandler(async (req) => {
+    if (req.url === 'https://www.jbsou.cn/' && !req.options.method) {
+      return makeResponse('document.cookie="mk_visit=voice-cookie;path=/";');
+    }
+    if (req.url === 'https://www.jbsou.cn/' && req.options.method === 'POST') {
+      return makeResponse({
+        data: [{ name: '我爱过你 于心有愧', artist: '卢卢快闭嘴', url: 'api.php?get=url&id=voice' }],
+      });
+    }
+    if (req.url === 'https://www.jbsou.cn/api.php?get=url&id=voice') {
+      return audioResponse('https://kw-er.kuwo.cn/voice.mp3', {
+        range: 'bytes 0-0/90000',
+      });
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+  await assert.rejects(
+    () => plugin.capability.getAudioSource({
+      id: '001jkNtM3ky7Ay',
+      title: '我爱过你 于心有愧',
+      artists: [{ name: '卢卢快闭嘴' }],
+      durationMs: 223000,
+      source: 'qq',
+    }, 'lossless'),
+    (err) => err.code === 'no-stream' && /语音播报/.test(err.message),
+  );
+});
+
+test('煎饼搜：模式 B 跳过原曲平台，并发搜索两个目标平台并拒绝低码率语音片段', async () => {
+  const plugin = loadPlugin('jbsou');
+  const postTypes = [];
+  plugin.setHandler(async (req) => {
+    if (req.url === 'https://www.jbsou.cn/' && !req.options.method) {
+      return makeResponse('document.cookie="mk_visit=cross-cookie;path=/";');
+    }
+    if (req.url === 'https://www.jbsou.cn/' && req.options.method === 'POST') {
+      const type = req.options.form.type;
+      postTypes.push(type);
+      assert.equal(req.options.form.input, '我爱过你 于心有愧 卢卢快闭嘴');
+      if (type === 'netease') {
+        return makeResponse({
+          data: [{ name: '我爱过你 于心有愧', artist: '卢卢快闭嘴', url: 'api.php?get=url&id=wy-voice' }],
+        });
+      }
+      if (type === 'kugou') {
+        return makeResponse({
+          data: [{ name: '我爱过你 于心有愧', artist: '卢卢快闭嘴', url: 'api.php?get=url&id=kg-full' }],
+        });
+      }
+      throw new Error('模式 B 不应搜索原曲平台：' + type);
+    }
+    if (req.url === 'https://www.jbsou.cn/api.php?get=url&id=wy-voice') {
+      return audioResponse('https://m801.music.126.net/voice.mp3', {
+        range: 'bytes 0-0/90000',
+      });
+    }
+    if (req.url === 'https://www.jbsou.cn/api.php?get=url&id=kg-full') {
+      return audioResponse('https://fsandroid.kugou.com/full.mp3');
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+  const result = await plugin.capability.getAudioSource({
+    id: '001jkNtM3ky7Ay',
+    title: '我爱过你 于心有愧',
+    artists: [{ name: '卢卢快闭嘴' }],
+    durationMs: 223000,
+    source: 'qq',
+    candidates: [],
+  }, 'lossless');
+  assert.equal(result.url, 'https://fsandroid.kugou.com/full.mp3');
+  assert.equal(result.viaSource, 'kugou');
+  assert.equal(result.partial, false);
+  assert.deepEqual(postTypes.sort(), ['kugou', 'netease']);
+  assert.equal(plugin.requests.filter((req) => req.url === 'https://www.jbsou.cn/' && !req.options.method).length, 1);
 });
 
 const KOREAN_SONG = {
