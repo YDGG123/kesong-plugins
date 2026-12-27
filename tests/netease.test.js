@@ -13,6 +13,8 @@ const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
 const EAPI_KEY = 'e82ckenh8dichen8';
 const EAPI_SEP = '-36cd479b6b5-';
+const WEAPI_IV = '0102030405060708';
+const WEAPI_PRESET_KEY = '0CoJUm6Qyw8W8jud';
 
 function response(status, payload) {
   const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
@@ -34,6 +36,41 @@ function aesEcbHex(data, key) {
 function aesEcbDecryptUtf8(hex, key) {
   const decipher = crypto.createDecipheriv('aes-128-ecb', Buffer.from(key, 'utf8'), null);
   return Buffer.concat([decipher.update(Buffer.from(hex, 'hex')), decipher.final()]).toString('utf8');
+}
+
+function aesCbcEncryptBase64(text, key) {
+  const cipher = crypto.createCipheriv(
+    'aes-128-cbc',
+    Buffer.from(key, 'utf8'),
+    Buffer.from(WEAPI_IV, 'utf8'),
+  );
+  return Buffer.concat([cipher.update(Buffer.from(text, 'utf8')), cipher.final()]).toString(
+    'base64',
+  );
+}
+
+function aesCbcDecryptUtf8(base64, key) {
+  const decipher = crypto.createDecipheriv(
+    'aes-128-cbc',
+    Buffer.from(key, 'utf8'),
+    Buffer.from(WEAPI_IV, 'utf8'),
+  );
+  return Buffer.concat([
+    decipher.update(Buffer.from(base64, 'base64')),
+    decipher.final(),
+  ]).toString('utf8');
+}
+
+function parseWeapiBody(rawBody, reversedKey) {
+  const form = new URLSearchParams(rawBody);
+  const params = form.get('params');
+  assert.ok(params, 'weapi 请求体缺少 params');
+  assert.match(form.get('encSecKey') || '', /^[0-9a-f]+$/i, 'encSecKey 必须是十六进制');
+  const secretKey = String(reversedKey || '').split('').reverse().join('');
+  assert.equal(secretKey.length, 16, 'weapi 临时密钥必须是 16 位');
+  const first = aesCbcDecryptUtf8(params, secretKey);
+  const text = aesCbcDecryptUtf8(first, WEAPI_PRESET_KEY);
+  return JSON.parse(text);
 }
 
 function parseEapiBody(rawBody) {
@@ -72,6 +109,7 @@ function makeHarness(options = {}) {
   const jar = [];
   const cookieCalls = [];
   const requests = [];
+  const rsaInputs = [];
   const calls = [];
   const webSessions = [];
   const logs = [];
@@ -136,9 +174,20 @@ function makeHarness(options = {}) {
         crypto.createHash('md5').update(Buffer.from(String(data), 'utf8')).digest('hex'),
       aes: {
         encrypt: async (data, key, opts = {}) => {
+          if (opts.mode === 'cbc') {
+            assert.equal(opts.iv, WEAPI_IV);
+            const out = aesCbcEncryptBase64(String(data), String(key));
+            return opts.output === 'hex' ? Buffer.from(out, 'base64').toString('hex') : out;
+          }
           assert.equal(opts.mode, 'ecb');
           const hex = aesEcbHex(String(data), String(key));
           return opts.output === 'hex' ? hex : Buffer.from(hex, 'hex').toString('base64');
+        },
+      },
+      rsa: {
+        encrypt: async (data, publicKey, opts = {}) => {
+          rsaInputs.push({ data: String(data), publicKey, opts });
+          return Buffer.from(String(data), 'utf8').toString('hex');
         },
       },
       randomBytes: async (n) => new Uint8Array(crypto.randomBytes(n)),
@@ -186,7 +235,23 @@ function makeHarness(options = {}) {
         requests.push({ url, opts });
         assert.equal(opts.method, 'POST');
         assert.equal(opts.headers['Content-Type'], 'application/x-www-form-urlencoded');
-        const parsed = parseEapiBody(opts.body);
+        let parsed;
+        if (typeof opts.body === 'string' && opts.body.includes('encSecKey=')) {
+          const u = new URL(url);
+          assert.equal(u.origin, 'https://music.163.com');
+          assert.ok(u.pathname.startsWith('/weapi/'));
+          const apiPath = '/api/' + u.pathname.slice('/weapi/'.length);
+          assert.ok(rsaInputs.length > 0, 'weapi 请求前必须先做 RSA 加密');
+          const rsa = rsaInputs[rsaInputs.length - 1];
+          assert.equal(rsa.opts.padding, 'none');
+          assert.match(rsa.publicKey, /BEGIN PUBLIC KEY/);
+          const body = parseWeapiBody(opts.body, rsa.data);
+          parsed = { apiPath, body, crypto: 'weapi' };
+        } else {
+          assert.equal(new URL(url).origin, 'https://interface.music.163.com');
+          parsed = parseEapiBody(opts.body);
+          parsed.crypto = 'eapi';
+        }
         calls.push(parsed);
         if (parsed.apiPath === '/api/w/nuser/account/get') accountCalls.push(parsed);
         const handler = routes[parsed.apiPath];
@@ -227,6 +292,7 @@ function makeHarness(options = {}) {
     secrets,
     cookieCalls,
     requests,
+    rsaInputs,
     calls,
     webSessions,
     logs,
@@ -259,13 +325,15 @@ function authError(code) {
 
 test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.4.0');
+  assert.equal(manifest.version, '0.5.0');
   assert.equal(manifest.host, '>=1.0.8 <2.0.0');
-  assert.ok(manifest.permissions.includes('ui.web'));
+  assert.equal(manifest.permissions.includes('ui.web'), false);
   assert.ok(manifest.permissions.includes('net'));
   assert.ok(manifest.permissions.includes('storage'));
   assert.ok(manifest.permissions.includes('secrets'));
   assert.deepEqual(manifest.secrets, ['session']);
+  assert.match(manifest.description, /网易云音乐 App \/ 微信/);
+  assert.match(manifest.description, /手机号验证码登录/);
   assert.equal(manifest.sources[0].id, 'netease');
   assert.deepEqual(manifest.sources[0].requires, [
     'search@1',
@@ -293,51 +361,103 @@ test('注册的能力与清单 requires 完全一致，且不注册云端不喜�
   assert.equal(h.mutations.getDislikes, undefined);
   assert.equal(h.mutations.editDislikes, undefined);
   assert.equal(h.mutations.deletePlaylist !== undefined, true);
-  for (const fn of ['getLoginMethods', 'createQrLogin', 'pollQrLogin', 'webLogin', 'restoreSession', 'refreshSession', 'logout']) {
+  for (const fn of [
+    'getLoginMethods',
+    'createQrLogin',
+    'pollQrLogin',
+    'sendSmsCode',
+    'smsLogin',
+    'restoreSession',
+    'refreshSession',
+    'logout',
+  ]) {
     assert.equal(typeof h.auth[fn], 'function', 'auth@1 缺少 ' + fn);
   }
+  assert.equal(h.auth.webLogin, undefined, '网页登录入口应已移除');
 });
 
 // ---------- 登录 ----------
 
-test('登录方式：扫码登录 + 网页登录', () => {
+test('登录方式：扫码登录（网易云音乐 App / 微信）+ 手机号验证码，不含网页登录', () => {
   const h = makeHarness();
   const methods = h.auth.getLoginMethods();
-  assert.deepEqual(methods.map((m) => m.id), ['qr', 'web']);
-  assert.deepEqual(methods.map((m) => m.kind), ['qr', 'web']);
+  assert.deepEqual(methods.map((m) => m.id), ['qr', 'sms']);
+  assert.deepEqual(methods.map((m) => m.kind), ['qr', 'sms']);
+  assert.deepEqual(methods.map((m) => m.label), ['扫码登录', '手机号验证码']);
   assert.ok(methods.every((m) => m.label));
 });
 
-test('网页登录成功：桌面 UA 打开网易云登录页、回灌前先删同名旧 Cookie、eapi 校验账号并保存会话', async () => {
+test('发送短信验证码：weapi 加密请求、返回倒计时；风控返回官方验证页时透传 captchaUrl', async () => {
+  const h = makeHarness();
+  h.jar.push({ name: '__csrf', value: 'csrf-sms', domain: 'music.163.com', path: '/' });
+  h.routes['/api/sms/captcha/sent'] = { code: 200 };
+  const sent = await h.auth.sendSmsCode('138-0013-8000');
+  assert.deepEqual(sent, { retryAfterMs: 60000 });
+  const call = h.calls.at(-1);
+  assert.equal(call.crypto, 'weapi');
+  assert.equal(call.apiPath, '/api/sms/captcha/sent');
+  assert.equal(call.body.cellphone, '13800138000');
+  assert.equal(call.body.ctcode, '86');
+  assert.equal(call.body.secrete, 'music_middleuser_pclogin');
+  assert.equal(call.body.csrf_token, 'csrf-sms');
+  assert.equal(h.requests.at(-1).url, 'https://music.163.com/weapi/sms/captcha/sent');
+  assert.match(h.requests.at(-1).opts.headers['User-Agent'], /Chrome\/124/);
+
+  h.routes['/api/sms/captcha/sent'] = {
+    code: 8821,
+    message: '需要行为验证',
+    data: { securityURL: '//music.163.com/security?token=abc' },
+  };
+  const risk = await h.auth.sendSmsCode('13800138000');
+  assert.equal(risk.captchaUrl, 'https://music.163.com/security?token=abc');
+
+  h.routes['/api/sms/captcha/sent'] = {
+    code: 8821,
+    message: '需要行为验证',
+    data: { securityURL: 'https://evil.example.com/security' },
+  };
+  await assert.rejects(() => h.auth.sendSmsCode('13800138000'), /行为验证.*扫码登录/);
+
+  h.routes['/api/sms/captcha/sent'] = { code: -462, message: '操作频繁' };
+  await assert.rejects(() => h.auth.sendSmsCode('13800138000'), /操作过于频繁/);
+  h.routes['/api/sms/captcha/sent'] = { code: 400, message: '手机号格式错误' };
+  await assert.rejects(() => h.auth.sendSmsCode('13800138000'), /手机号格式错误/);
+  await assert.rejects(() => h.auth.sendSmsCode('123'), /11 位手机号/);
+});
+
+test('短信登录成功：eapi 校验手机号/验证码、回灌前先删同名旧 Cookie、校验账号并保存会话', async () => {
   const h = makeHarness();
   h.jar.push({ name: 'MUSIC_U', value: 'mu-old', domain: 'music.163.com', path: '/' });
   h.jar.push({ name: '__csrf', value: 'csrf-old', domain: 'music.163.com', path: '/' });
+  h.routes['/api/w/login/cellphone'] = { code: 200, token: 'mu-sms', __csrf: 'csrf-new' };
 
-  const session = await h.auth.webLogin();
+  const session = await h.auth.smsLogin('13800138000', '123456');
 
-  assert.equal(h.webSessions.length, 1);
-  const ws = h.webSessions[0];
-  assert.equal(ws.url, 'https://music.163.com/login');
-  assert.ok(!ws.url.includes('#'));
-  assert.match(ws.userAgent, /Chrome\/\d+/);
-  assert.ok(!/Mobile|iPhone|Android/i.test(ws.userAgent));
-  assert.deepEqual(ws.finish, { cookie: 'MUSIC_U' });
-  assert.equal(ws.timeoutMs, 600000);
+  const loginCall = h.calls[0];
+  assert.equal(loginCall.crypto, 'eapi');
+  assert.equal(loginCall.apiPath, '/api/w/login/cellphone');
+  assert.equal(loginCall.body.phone, '13800138000');
+  assert.equal(loginCall.body.captcha, '123456');
+  assert.equal(loginCall.body.countrycode, '86');
+  assert.equal(loginCall.body.type, '1');
+  assert.equal(loginCall.body.remember, 'true');
+  assert.equal(loginCall.body.https, 'true');
+  assert.equal(h.requests[0].url, 'https://interface.music.163.com/eapi/w/login/cellphone');
 
   const removeIdx = h.cookieCalls.findIndex((c) => c.op === 'remove' && c.name === 'MUSIC_U');
   const setIdx = h.cookieCalls.findIndex((c) => c.op === 'set' && c.name === 'MUSIC_U');
   assert.ok(removeIdx >= 0 && setIdx > removeIdx, 'MUSIC_U 必须先删后写');
   const musicUs = h.jar.filter((c) => c.name === 'MUSIC_U');
   assert.equal(musicUs.length, 1, '同名 MUSIC_U 不能重复');
-  assert.equal(musicUs[0].value, 'mu-new');
+  assert.equal(musicUs[0].value, 'mu-sms');
   assert.equal(musicUs[0].domain, 'interface.music.163.com');
   assert.equal(h.jar.filter((c) => c.name === '__csrf').length, 1);
 
-  assert.equal(h.requests.length, 1);
-  assert.equal(h.requests[0].url, 'https://interface.music.163.com/eapi/w/nuser/account/get');
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].url, 'https://interface.music.163.com/eapi/w/nuser/account/get');
   const parsed = h.accountCalls[0];
   assert.equal(parsed.apiPath, '/api/w/nuser/account/get');
-  assert.equal(parsed.body.header.MUSIC_U, 'mu-new');
+  assert.equal(parsed.body.header.MUSIC_U, 'mu-sms');
   assert.equal(parsed.body.header.__csrf, 'csrf-new');
   assert.match(parsed.body.header.deviceId, /^[0-9A-F]{52}$/);
   assert.equal(parsed.body.header.appver, '3.1.17.204416');
@@ -350,12 +470,12 @@ test('网页登录成功：桌面 UA 打开网易云登录页、回灌前先删�
   assert.equal(session.vipType, '11');
   assert.equal(session.isMember, true);
   assert.equal(session.membershipLabel, '黑胶VIP');
-  assert.equal(session.credentials.MUSIC_U, 'mu-new');
+  assert.equal(session.credentials.MUSIC_U, 'mu-sms');
   assert.equal(session.credentials.__csrf, 'csrf-new');
   assert.equal(session.credentials.userId, '123456');
   const saved = JSON.parse(await h.secrets.get('session'));
   assert.equal(saved.userId, '123456');
-  assert.equal(saved.credentials.MUSIC_U, 'mu-new');
+  assert.equal(saved.credentials.MUSIC_U, 'mu-sms');
 
   const deviceId = h.storage.get('device.v1');
   assert.match(deviceId, /^[0-9A-F]{52}$/);
@@ -363,18 +483,29 @@ test('网页登录成功：桌面 UA 打开网易云登录页、回灌前先删�
   assert.equal(h.accountCalls[1].body.header.deviceId, deviceId);
 });
 
-test('网页登录未拿到 MUSIC_U：报 auth-required，不写 Cookie 不请求账号接口', async () => {
-  const h = makeHarness({ webSession: { url: 'https://music.163.com/', cookies: { NMTID: 'x' } } });
-  await assert.rejects(() => h.auth.webLogin(), authError('auth-required'));
-  assert.equal(h.requests.length, 0);
-  assert.equal(h.jar.length, 0);
-});
-
-test('网页登录被宿主拒绝（例如权限不足）：错误原样抛出', async () => {
-  const denied = new Error('只能在登录流程中打开登录网页');
-  denied.code = 'permission-denied';
-  const h = makeHarness({ webError: denied });
-  await assert.rejects(() => h.auth.webLogin(), (err) => err.code === 'permission-denied');
+test('短信登录失败：验证码错误、风控 8821、限流、失效与未拿到凭证', async () => {
+  const h = makeHarness();
+  h.routes['/api/w/login/cellphone'] = { code: 503, message: '验证码错误' };
+  await assert.rejects(() => h.auth.smsLogin('13800138000', '123456'), /验证码错误/);
+  h.routes['/api/w/login/cellphone'] = { code: 8821, message: '需要行为验证' };
+  await assert.rejects(() => h.auth.smsLogin('13800138000', '123456'), /行为验证.*扫码登录/);
+  h.routes['/api/w/login/cellphone'] = { code: -462, message: '操作频繁' };
+  await assert.rejects(
+    () => h.auth.smsLogin('13800138000', '123456'),
+    authError('rate-limited'),
+  );
+  h.routes['/api/w/login/cellphone'] = { code: 301 };
+  await assert.rejects(
+    () => h.auth.smsLogin('13800138000', '123456'),
+    authError('auth-required'),
+  );
+  h.routes['/api/w/login/cellphone'] = { code: 200 };
+  await assert.rejects(
+    () => h.auth.smsLogin('13800138000', '123456'),
+    authError('auth-required'),
+  );
+  await assert.rejects(() => h.auth.smsLogin('13800138000', '12a'), /短信中的验证码/);
+  await assert.rejects(() => h.auth.smsLogin('123', '123456'), /11 位手机号/);
 });
 
 test('非会员账号不误报会员', async () => {
@@ -383,22 +514,31 @@ test('非会员账号不误报会员', async () => {
       code: 200,
       profile: { userId: 42, nickname: '普通用户', avatarUrl: '', vipType: 0 },
     },
+    routes: { '/api/w/login/cellphone': { code: 200, token: 'mu-normal' } },
   });
-  const session = await h.auth.webLogin();
+  const session = await h.auth.smsLogin('13800138000', '123456');
   assert.equal(session.isMember, false);
   assert.equal(session.membershipLabel, '');
   assert.equal(session.avatarUrl, '');
 });
 
-test('扫码登录：生成二维码 → 待扫码/已扫码/过期/风控 8821/确认成功', async () => {
+test('扫码登录：生成 web chainId 二维码（App / 微信）→ 待扫码/已扫码/过期/风控 8821/确认成功', async () => {
   const h = makeHarness();
   h.routes['/api/login/qrcode/unikey'] = { code: 200, unikey: 'KEYABC' };
   const ticket = await h.auth.createQrLogin();
   assert.equal(ticket.qrId, 'KEYABC');
-  assert.equal(ticket.qrText, 'https://music.163.com/login?codekey=KEYABC');
+  const qrUrl = new URL(ticket.qrText);
+  assert.equal(qrUrl.origin + qrUrl.pathname, 'https://music.163.com/login');
+  assert.equal(qrUrl.searchParams.get('codekey'), 'KEYABC');
+  assert.match(
+    qrUrl.searchParams.get('chainId') || '',
+    /^v1_[0-9A-F]{52}_web_login_\d+$/,
+    'QR 必须带 web chainId，才能与网页登录一致并支持微信扫码',
+  );
   assert.equal(ticket.pollIntervalMs, 2500);
   assert.equal(ticket.expiresInMs, 300000);
-  assert.ok(ticket.message);
+  assert.match(ticket.message, /网易云音乐 App/);
+  assert.match(ticket.message, /微信/);
   assert.equal(h.calls[0].body.type, 3);
 
   let next = { code: 801 };
@@ -418,7 +558,8 @@ test('扫码登录：生成二维码 → 待扫码/已扫码/过期/风控 8821/
   next = { code: 8821, message: '需要行为验证' };
   const risk = await h.auth.pollQrLogin('KEYABC');
   assert.equal(risk.status, 'cancelled');
-  assert.match(risk.message, /网页登录/);
+  assert.match(risk.message, /手机号验证码/);
+  assert.doesNotMatch(risk.message, /网页登录/);
   assert.ok(h.logs.some((l) => l.includes('8821')));
 
   // 确认成功：按名清掉旧 Cookie 后回灌单条 hostOnly 到 API host
@@ -502,8 +643,8 @@ test('续期：重新校验当前会话并刷新资料；失效返回 null；限
 
 test('退出登录：清空 Cookie、会话密文与账号缓存', async () => {
   const h = makeHarness();
-  await h.auth.webLogin();
-  assert.equal(h.jar.length, 3);
+  await loginAs(h);
+  assert.equal(h.jar.length, 1);
   assert.ok(h.secrets.has('session'));
   h.storage.set('playlists.v1', { owner: '123456', likedId: '1', items: [] });
   await h.auth.logout();
@@ -515,7 +656,10 @@ test('退出登录：清空 Cookie、会话密文与账号缓存', async () => {
 test('刷新接口 HTTP 失败按语义错误处理', async () => {
   const h = makeHarness();
   h.host.net.fetch = async () => response(503, 'bad gateway');
-  await assert.rejects(() => h.auth.webLogin(), authError('network'));
+  await assert.rejects(
+    () => h.auth.restoreSession({ v: 1, MUSIC_U: 'mu-fail', userId: '1' }),
+    authError('network'),
+  );
 });
 
 test('未登录调用账号能力：报 auth-required，不发请求', async () => {

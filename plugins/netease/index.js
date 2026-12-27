@@ -8,17 +8,23 @@ module.exports.activate = function (host) {
   var EAPI_KEY = 'e82ckenh8dichen8';
   var EAPI_SEP = '-36cd479b6b5-';
   var COOKIE_DOMAIN = 'interface.music.163.com';
+  var WEAPI_HOST = 'https://music.163.com';
+  var WEAPI_IV = '0102030405060708';
+  var WEAPI_PRESET_KEY = '0CoJUm6Qyw8W8jud';
+  var WEAPI_BASE62 = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  var WEAPI_PUBLIC_KEY =
+    '-----BEGIN PUBLIC KEY-----\n' +
+    'MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDgtQn2JZ34ZC28NWYpAUd98iZ37BUrX/aKzmFbt7clFSs6sXqHauqKWqdtLkF2KexO40H1YTX8z2lSgBBOAxLsvaklV8k4cBFK9snQXE9/DDaFt6Rr7iVZMldczhC0JNgTz+SHXT6CBHuX3e9SdB1Ua44oncaTWz7OBGLbCiK45wIDAQAB\n' +
+    '-----END PUBLIC KEY-----';
+  var WEAPI_UA =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    'Chrome/124.0.0.0 Safari/537.36';
   var UA =
     'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
     'Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.17.204416';
   var APPVER = '3.1.17.204416';
   var VERSIONCODE = '140';
   var DEVICE_ID_RE = /^[0-9A-F]{52}$/;
-  // 手机 UA 打开首页会进手机版页面（没有登录入口）；用桌面 Chrome UA 直接进桌面登录页（扫码 + 手机号登录）。
-  var WEB_LOGIN_URL = 'https://music.163.com/login';
-  var WEB_LOGIN_UA =
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ' +
-    'Chrome/120.0.0.0 Safari/537.36';
   var PLAYLISTS_KEY = 'playlists.v1';
   // 私人漫游可选项目录：听歌模式与场景模式都走同一个 /api/v1/radio/get，
   // 只是请求体带 mode（场景再带 subMode）；非法值服务端会静默按默认推荐，所以插件侧做白名单。
@@ -180,6 +186,68 @@ module.exports.activate = function (host) {
     return json;
   }
 
+  // ---------- weapi 请求层（网页端登录/短信接口） ----------
+
+  async function randomWeapiKey() {
+    var bytes = await host.crypto.randomBytes(16);
+    var key = '';
+    for (var i = 0; i < 16; i++) {
+      key += WEAPI_BASE62[bytes[i] % WEAPI_BASE62.length];
+    }
+    return key;
+  }
+
+  async function weapi(path, data, opts) {
+    opts = opts || {};
+    var body = Object.assign({}, data || {});
+    body.csrf_token = asText(await host.net.cookies.get('__csrf'));
+    var text = JSON.stringify(body);
+    var first = await host.crypto.aes.encrypt(text, WEAPI_PRESET_KEY, {
+      mode: 'cbc',
+      iv: WEAPI_IV,
+      output: 'base64',
+    });
+    var secretKey = await randomWeapiKey();
+    var params = await host.crypto.aes.encrypt(first, secretKey, {
+      mode: 'cbc',
+      iv: WEAPI_IV,
+      output: 'base64',
+    });
+    var encSecKey = await host.crypto.rsa.encrypt(
+      secretKey.split('').reverse().join(''),
+      WEAPI_PUBLIC_KEY,
+      { padding: 'none', output: 'hex' },
+    );
+    var url = WEAPI_HOST + '/weapi/' + path.replace(/^\/(?:weapi|api)\//, '');
+    var res = await host.net.fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': WEAPI_UA,
+        Referer: 'https://music.163.com/',
+      },
+      body: 'params=' + encodeURIComponent(params) + '&encSecKey=' + encodeURIComponent(encSecKey),
+      timeout: opts.timeout || 15000,
+      cookies: opts.cookies !== false,
+    });
+    if (res.status === 429) {
+      throw host.sources.error('rate-limited', '网易云请求太频繁，请稍后再试');
+    }
+    if (!res.ok) {
+      throw host.sources.error('network', '网易云接口请求失败（HTTP ' + res.status + '）');
+    }
+    var json;
+    try {
+      json = await res.json();
+    } catch (e) {
+      throw new Error('网易云接口返回格式异常');
+    }
+    if (!json || typeof json !== 'object') {
+      throw new Error('网易云接口返回格式异常');
+    }
+    return json;
+  }
+
   // ---------- Cookie 回灌 ----------
 
   async function applyCookies(cookies) {
@@ -293,21 +361,30 @@ module.exports.activate = function (host) {
   function getLoginMethods() {
     return [
       { id: 'qr', label: '扫码登录', kind: 'qr' },
-      { id: 'web', label: '网页登录', kind: 'web' },
+      { id: 'sms', label: '手机号验证码', kind: 'sms' },
     ];
   }
 
   async function createQrLogin() {
     var json = await eapi('/api/login/qrcode/unikey', { type: 3 });
+    if (json && json.code === 8821) {
+      throw new Error('网易云获取二维码触发了安全验证，请稍后重试，或改用手机号验证码登录');
+    }
     ensureOk(json, '获取登录二维码');
     var key = asText(json.unikey);
     if (!key) throw new Error('网易云没有返回登录二维码，请重试');
+    var deviceId = await ensureDeviceId();
+    var chainId = 'v1_' + deviceId + '_web_login_' + Date.now();
     return {
       qrId: key,
-      qrText: 'https://music.163.com/login?codekey=' + key,
+      qrText:
+        'https://music.163.com/login?codekey=' +
+        encodeURIComponent(key) +
+        '&chainId=' +
+        encodeURIComponent(chainId),
       expiresInMs: 300000,
       pollIntervalMs: 2500,
-      message: '打开网易云音乐 App 扫码登录',
+      message: '使用网易云音乐 App 或微信扫一扫登录',
     };
   }
 
@@ -328,10 +405,10 @@ module.exports.activate = function (host) {
       return { status: 'confirmed', session: session };
     }
     if (code === 8821) {
-      host.log.warn('网易云扫码登录被风控拦截（8821），引导用户使用网页登录');
+      host.log.warn('网易云扫码登录被风控拦截（8821），引导用户改用手机号验证码登录');
       return {
         status: 'cancelled',
-        message: '网易云风控拦截了扫码登录，请改用「网页登录」',
+        message: '网易云风控拦截了扫码登录，请稍后重试或改用手机号验证码登录',
       };
     }
     if (code === 301 || code === 302 || code === 401) {
@@ -350,21 +427,123 @@ module.exports.activate = function (host) {
     // 单次轮询无需服务端取消。
   }
 
-  async function webLogin() {
-    var res = await host.ui.openWebSession({
-      url: WEB_LOGIN_URL,
-      title: '登录网易云音乐',
-      userAgent: WEB_LOGIN_UA,
-      finish: { cookie: 'MUSIC_U' },
-      timeoutMs: 600000,
-    });
-    var cookies =
-      res && res.cookies && typeof res.cookies === 'object' ? res.cookies : {};
-    if (!asText(cookies.MUSIC_U)) {
-      throw host.sources.error('auth-required', '网页登录没有拿到网易云凭证，请重试');
+  function normalizePhone(phone) {
+    var digits = asText(phone).replace(/\D/g, '');
+    if (!/^1\d{10}$/.test(digits)) throw new Error('请输入 11 位手机号');
+    return digits;
+  }
+
+  function normalizeSmsCode(code) {
+    var digits = asText(code).replace(/\D/g, '');
+    if (!/^\d{4,8}$/.test(digits)) throw new Error('请输入短信中的验证码');
+    return digits;
+  }
+
+  function extractCaptchaUrl(json) {
+    if (!json || typeof json !== 'object') return '';
+    var roots = [json, json.data, json.result, json.data && json.data.data];
+    var keys = [
+      'captchaUrl',
+      'captchaURL',
+      'securityURL',
+      'securityUrl',
+      'verifyUrl',
+      'verifyURL',
+      'redirectUrl',
+    ];
+    for (var i = 0; i < roots.length; i++) {
+      var root = roots[i];
+      if (!root || typeof root !== 'object') continue;
+      for (var j = 0; j < keys.length; j++) {
+        var value = asText(root[keys[j]]);
+        if (!value) continue;
+        if (value.indexOf('//') === 0) value = 'https:' + value;
+        if (
+          /^https:\/\/([a-z0-9-]+\.)*(163\.com|163yun\.com)(\/|$)/i.test(value)
+        ) {
+          return value;
+        }
+      }
     }
-    await applyCookies(cookies);
-    host.log.info('网易云网页登录已拿到 MUSIC_U，正在校验账号');
+    return '';
+  }
+
+  function smsSendError(json, code) {
+    var msg = asText(json && (json.message || json.msg));
+    if (code === 8821 || code === 8820) {
+      return '网易云要求行为验证，但当前没有返回官方验证页面；请改用扫码登录，或稍后再试';
+    }
+    if (code === 400) return msg || '手机号格式有误，请检查后重试';
+    if (code === 405 || code === -460 || code === -461 || code === -462 || code === 429) {
+      return '操作过于频繁，请稍后再试';
+    }
+    return '获取验证码失败' + (code != null ? '（' + code + '）' : '') + (msg ? '：' + msg : '');
+  }
+
+  function smsLoginError(json, code) {
+    var msg = asText(json && (json.message || json.msg));
+    if (code === 8821 || code === 8820) {
+      return '网易云要求行为验证，请改用扫码登录或稍后再试';
+    }
+    if (code === 502 || code === 503 || code === 400) {
+      return msg || '验证码错误或已过期，请重新输入或重新获取';
+    }
+    if (code === 405 || code === -460 || code === -461 || code === -462 || code === 429) {
+      return '操作过于频繁，请稍后再试';
+    }
+    if (code === 301 || code === 302 || code === 401) {
+      return '网易云登录已失效，请重新登录';
+    }
+    return '短信登录失败' + (code != null ? '（' + code + '）' : '') + (msg ? '：' + msg : '');
+  }
+
+  async function sendSmsCode(phone) {
+    var normalized = normalizePhone(phone);
+    var json = await weapi('/api/sms/captcha/sent', {
+      ctcode: '86',
+      secrete: 'music_middleuser_pclogin',
+      cellphone: normalized,
+    });
+    var code = json && json.code;
+    if (code === 200) return { retryAfterMs: 60000 };
+    var captchaUrl = extractCaptchaUrl(json);
+    if (captchaUrl) {
+      host.log.info('网易云短信发送需要安全验证，打开官方验证页');
+      return { captchaUrl: captchaUrl, retryAfterMs: 60000 };
+    }
+    throw new Error(smsSendError(json, code));
+  }
+
+  async function smsLogin(phone, code) {
+    var normalizedPhone = normalizePhone(phone);
+    var smsCode = normalizeSmsCode(code);
+    var json = await eapi('/api/w/login/cellphone', {
+      type: '1',
+      https: 'true',
+      phone: normalizedPhone,
+      countrycode: '86',
+      captcha: smsCode,
+      remember: 'true',
+    });
+    var bizCode = json && json.code;
+    if (bizCode !== 200) {
+      var loginMsg = smsLoginError(json, bizCode);
+      if (bizCode === 301 || bizCode === 302 || bizCode === 401) {
+        throw host.sources.error('auth-required', loginMsg);
+      }
+      if (bizCode === 405 || bizCode === -460 || bizCode === -461 || bizCode === -462 || bizCode === 429) {
+        throw host.sources.error('rate-limited', loginMsg);
+      }
+      throw new Error(loginMsg);
+    }
+    var preferred = {};
+    if (asText(json.token)) preferred.MUSIC_U = asText(json.token);
+    if (asText(json.__csrf)) preferred.__csrf = asText(json.__csrf);
+    if (asText(json.NMTID)) preferred.NMTID = asText(json.NMTID);
+    var normalized = await normalizeAuthCookies(preferred);
+    if (!normalized) {
+      throw host.sources.error('auth-required', '短信登录成功但没拿到网易云凭证，请重试');
+    }
     return await verifyAndBuildSession();
   }
 
@@ -1142,7 +1321,8 @@ module.exports.activate = function (host) {
         createQrLogin: createQrLogin,
         pollQrLogin: pollQrLogin,
         cancelLogin: cancelLogin,
-        webLogin: webLogin,
+        sendSmsCode: sendSmsCode,
+        smsLogin: smsLogin,
         restoreSession: restoreSession,
         refreshSession: refreshSession,
         logout: logout,

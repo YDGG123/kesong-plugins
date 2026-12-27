@@ -36,7 +36,7 @@
 
 | 参考项目 | 仓库地址 | 许可证 | 对应能力 |
 | --- | --- | --- | --- |
-| NeteaseCloudMusicApi（`MFC-Creations` 社区维护分支） | <https://github.com/MFC-Creations/NeteaseCloudMusicApi> | MIT | 私人漫游 `module/radio_fm_personal_mode.js` 的协议参数：`/api/v1/radio/get` 通过 `mode`（`DEFAULT` / `FAMILIAR` / `EXPLORE` / `SCENE_RCMD`）与 `subMode`（`EXERCISE` / `FOCUS` / `NIGHT_EMO`）切换听歌模式与场景；歌曲与歌单搜索对应 `cloudsearch` 的 `type:1000`（返回 `result.playlists[]` 与 `playlistCount`），公开歌单详情走 `/api/v6/playlist/detail`；经真实账号核对返回后独立实现，未复制源码 |
+| NeteaseCloudMusicApi（`MFC-Creations` 社区维护分支） | <https://github.com/MFC-Creations/NeteaseCloudMusicApi> | MIT | 私人漫游 `module/radio_fm_personal_mode.js` 的协议参数：`/api/v1/radio/get` 通过 `mode`（`DEFAULT` / `FAMILIAR` / `EXPLORE` / `SCENE_RCMD`）与 `subMode`（`EXERCISE` / `FOCUS` / `NIGHT_EMO`）切换听歌模式与场景；歌曲与歌单搜索对应 `cloudsearch` 的 `type:1000`（返回 `result.playlists[]` 与 `playlistCount`），公开歌单详情走 `/api/v6/playlist/detail`；扫码登录参考 `module/login_qr_key.js` / `login_qr_create.js` / `login_qr_check.js`（eapi `type:3`，网页平台二维码附加 `chainId`），短信发送参考 `module/captcha_sent.js`（weapi `/weapi/sms/captcha/sent`），手机号验证码登录参考 `module/login_cellphone.js` 与 chaunsin/netease-cloud-music 的 eapi `/api/w/login/cellphone` 实现；登录风控提示见 <https://gitee.com/chaunsin/netease-cloud-music>；经核对协议后独立实现，未复制源码 |
 
 ## 四、第三方补源与洛雪（LX Music）脚本兼容
 
