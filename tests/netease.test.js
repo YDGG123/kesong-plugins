@@ -325,7 +325,7 @@ function authError(code) {
 
 test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.5.0');
+  assert.equal(manifest.version, '0.5.1');
   assert.equal(manifest.host, '>=1.0.8 <2.0.0');
   assert.equal(manifest.permissions.includes('ui.web'), false);
   assert.ok(manifest.permissions.includes('net'));
@@ -425,7 +425,7 @@ test('发送短信验证码：weapi 加密请求、返回倒计时；风控返�
   await assert.rejects(() => h.auth.sendSmsCode('123'), /11 位手机号/);
 });
 
-test('短信登录成功：eapi 校验手机号/验证码、回灌前先删同名旧 Cookie、校验账号并保存会话', async () => {
+test('短信登录成功：weapi 走与发短信一致的网页环境、回灌前先删同名旧 Cookie、校验账号并保存会话', async () => {
   const h = makeHarness();
   h.jar.push({ name: 'MUSIC_U', value: 'mu-old', domain: 'music.163.com', path: '/' });
   h.jar.push({ name: '__csrf', value: 'csrf-old', domain: 'music.163.com', path: '/' });
@@ -434,7 +434,7 @@ test('短信登录成功：eapi 校验手机号/验证码、回灌前先删同�
   const session = await h.auth.smsLogin('13800138000', '123456');
 
   const loginCall = h.calls[0];
-  assert.equal(loginCall.crypto, 'eapi');
+  assert.equal(loginCall.crypto, 'weapi');
   assert.equal(loginCall.apiPath, '/api/w/login/cellphone');
   assert.equal(loginCall.body.phone, '13800138000');
   assert.equal(loginCall.body.captcha, '123456');
@@ -442,7 +442,8 @@ test('短信登录成功：eapi 校验手机号/验证码、回灌前先删同�
   assert.equal(loginCall.body.type, '1');
   assert.equal(loginCall.body.remember, 'true');
   assert.equal(loginCall.body.https, 'true');
-  assert.equal(h.requests[0].url, 'https://interface.music.163.com/eapi/w/login/cellphone');
+  assert.equal(loginCall.body.secureCaptcha, '');
+  assert.equal(h.requests[0].url, 'https://music.163.com/weapi/w/login/cellphone');
 
   const removeIdx = h.cookieCalls.findIndex((c) => c.op === 'remove' && c.name === 'MUSIC_U');
   const setIdx = h.cookieCalls.findIndex((c) => c.op === 'set' && c.name === 'MUSIC_U');
@@ -489,6 +490,30 @@ test('短信登录失败：验证码错误、风控 8821、限流、失效与未
   await assert.rejects(() => h.auth.smsLogin('13800138000', '123456'), /验证码错误/);
   h.routes['/api/w/login/cellphone'] = { code: 8821, message: '需要行为验证' };
   await assert.rejects(() => h.auth.smsLogin('13800138000', '123456'), /行为验证.*扫码登录/);
+  h.routes['/api/w/login/cellphone'] = { code: 10004, message: '当前登录存在安全风险，请稍后再试' };
+  await assert.rejects(
+    () => h.auth.smsLogin('13800138000', '123456'),
+    /登录存在安全风险.*扫码登录/,
+  );
+  h.routes['/api/w/login/cellphone'] = {
+    code: 10004,
+    message: '当前登录存在安全风险，请稍后再试',
+    data: { securityURL: '//music.163.com/security?scope=login&token=xyz' },
+  };
+  const captcha = await h.auth.smsLogin('13800138000', '123456');
+  assert.deepEqual(captcha, {
+    captchaUrl: 'https://music.163.com/security?scope=login&token=xyz',
+    retryAfterMs: 60000,
+  });
+  h.routes['/api/w/login/cellphone'] = {
+    code: 10004,
+    message: '当前登录存在安全风险，请稍后再试',
+    data: { securityURL: 'https://evil.example.com/security' },
+  };
+  await assert.rejects(
+    () => h.auth.smsLogin('13800138000', '123456'),
+    /登录存在安全风险.*扫码登录/,
+  );
   h.routes['/api/w/login/cellphone'] = { code: -462, message: '操作频繁' };
   await assert.rejects(
     () => h.auth.smsLogin('13800138000', '123456'),

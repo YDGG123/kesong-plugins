@@ -2,7 +2,7 @@
   "plugin": 1,
   "id": "kesong-netease",
   "name": "网易云音乐",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "host": ">=1.0.8 <2.0.0",
   "main": "index.js",
   "author": "可颂",

@@ -485,6 +485,9 @@ module.exports.activate = function (host) {
     if (code === 8821 || code === 8820) {
       return '网易云要求行为验证，请改用扫码登录或稍后再试';
     }
+    if (code === 10004) {
+      return '网易云登录存在安全风险，请稍后再试，或改用扫码登录';
+    }
     if (code === 502 || code === 503 || code === 400) {
       return msg || '验证码错误或已过期，请重新输入或重新获取';
     }
@@ -517,16 +520,24 @@ module.exports.activate = function (host) {
   async function smsLogin(phone, code) {
     var normalizedPhone = normalizePhone(phone);
     var smsCode = normalizeSmsCode(code);
-    var json = await eapi('/api/w/login/cellphone', {
+    // 与发送短信保持同一套网页端（weapi）环境：同域名、同 UA、同 Cookie，
+    // 避免“网页发短信 + 桌面 eapi 登录”的跨环境差异被风控判定为异常。
+    var json = await weapi('/api/w/login/cellphone', {
       type: '1',
       https: 'true',
       phone: normalizedPhone,
       countrycode: '86',
       captcha: smsCode,
       remember: 'true',
+      secureCaptcha: '',
     });
     var bizCode = json && json.code;
     if (bizCode !== 200) {
+      var captchaUrl = extractCaptchaUrl(json);
+      if (captchaUrl) {
+        host.log.info('网易云短信登录需要安全验证，打开官方验证页');
+        return { captchaUrl: captchaUrl, retryAfterMs: 60000 };
+      }
       var loginMsg = smsLoginError(json, bizCode);
       if (bizCode === 301 || bizCode === 302 || bizCode === 401) {
         throw host.sources.error('auth-required', loginMsg);
