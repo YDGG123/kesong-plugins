@@ -1,7 +1,7 @@
 'use strict';
 
 // 可颂官方插件：网易云音乐（搜索 / 取流 / 歌词 / 账号资料库 / 推荐 / 云端写入）。
-// 接口协议独立实现（eapi 加密请求层），扫码登录风控（8821）时回退桌面网页登录。
+// 接口协议独立实现（eapi 加密请求层），手机号登录走官方移动版网页。
 module.exports.activate = function (host) {
   var SOURCE_ID = 'netease';
   var EAPI_HOST = 'https://interface.music.163.com';
@@ -19,10 +19,11 @@ module.exports.activate = function (host) {
   var WEAPI_UA =
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ' +
     'Chrome/124.0.0.0 Safari/537.36';
-  var WEB_LOGIN_URL = 'https://music.163.com/login';
+  // 移动版登录页只保留手机号登录，不再展示二维码、客户端下载和其他登录方式。
+  var WEB_LOGIN_URL = 'https://music.163.com/m/login';
   var WEB_LOGIN_UA =
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ' +
-    'Chrome/120.0.0.0 Safari/537.36';
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 ' +
+    '(KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
   var UA =
     'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
     'Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.17.204416';
@@ -365,14 +366,14 @@ module.exports.activate = function (host) {
   function getLoginMethods() {
     return [
       { id: 'qr', label: '扫码登录', kind: 'qr' },
-      { id: 'sms', label: '手机号验证码', kind: 'sms' },
+      { id: 'web', label: '手机号登录', kind: 'web' },
     ];
   }
 
   async function createQrLogin() {
     var json = await eapi('/api/login/qrcode/unikey', { type: 3 });
     if (json && json.code === 8821) {
-      throw new Error('网易云获取二维码触发了安全验证，请稍后重试，或改用手机号验证码登录');
+      throw new Error('网易云获取二维码触发了安全验证，请稍后重试，或改用手机号登录');
     }
     ensureOk(json, '获取登录二维码');
     var key = asText(json.unikey);
@@ -409,10 +410,10 @@ module.exports.activate = function (host) {
       return { status: 'confirmed', session: session };
     }
     if (code === 8821) {
-      host.log.warn('网易云扫码登录被风控拦截（8821），引导用户改用手机号验证码登录');
+      host.log.warn('网易云扫码登录被风控拦截（8821），引导用户改用手机号登录');
       return {
         status: 'cancelled',
-        message: '网易云风控拦截了扫码登录，请稍后重试或改用手机号验证码登录',
+        message: '网易云风控拦截了扫码登录，请稍后重试或改用手机号登录',
       };
     }
     if (code === 301 || code === 302 || code === 401) {

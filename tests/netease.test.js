@@ -325,7 +325,7 @@ function authError(code) {
 
 test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.5.4');
+  assert.equal(manifest.version, '0.5.5');
   assert.equal(manifest.host, '>=1.0.8 <2.0.0');
   assert.equal(manifest.permissions.includes('ui.web'), true, '手机号风控兜底需要打开官方登录网页');
   assert.ok(manifest.permissions.includes('net'));
@@ -333,7 +333,7 @@ test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 sessio
   assert.ok(manifest.permissions.includes('secrets'));
   assert.deepEqual(manifest.secrets, ['session']);
   assert.match(manifest.description, /网易云音乐 App \/ 微信/);
-  assert.match(manifest.description, /手机号验证码登录/);
+  assert.match(manifest.description, /官方手机号登录/);
   assert.equal(manifest.sources[0].id, 'netease');
   assert.deepEqual(manifest.sources[0].requires, [
     'search@1',
@@ -374,18 +374,19 @@ test('注册的能力与清单 requires 完全一致，且不注册云端不喜�
   ]) {
     assert.equal(typeof h.auth[fn], 'function', 'auth@1 缺少 ' + fn);
   }
-  assert.equal(typeof h.auth.webLogin, 'function', '网页登录只作为手机号页兜底保留');
+  assert.equal(typeof h.auth.webLogin, 'function', '网页登录用于手机号登录');
 });
 
 // ---------- 登录 ----------
 
-test('登录方式：扫码登录（网易云音乐 App / 微信）+ 手机号验证码，不含网页登录', () => {
+test('登录方式：扫码登录（网易云音乐 App / 微信）+ 官方移动网页手机号登录', () => {
   const h = makeHarness();
   const methods = h.auth.getLoginMethods();
-  assert.deepEqual(methods.map((m) => m.id), ['qr', 'sms']);
-  assert.deepEqual(methods.map((m) => m.kind), ['qr', 'sms']);
-  assert.deepEqual(methods.map((m) => m.label), ['扫码登录', '手机号验证码']);
+  assert.deepEqual(methods.map((m) => m.id), ['qr', 'web']);
+  assert.deepEqual(methods.map((m) => m.kind), ['qr', 'web']);
+  assert.deepEqual(methods.map((m) => m.label), ['扫码登录', '手机号登录']);
   assert.ok(methods.every((m) => m.label));
+  assert.equal(methods.some((m) => m.kind === 'sms'), false, '直接短信登录会被网易云风控，不再作为登录方式');
 });
 
 test('发送短信验证码：weapi 加密请求、返回倒计时；风控返回官方验证页时透传 captchaUrl', async () => {
@@ -557,7 +558,7 @@ test('短信登录失败：验证码错误、风控 8821、限流、失效与未
   await assert.rejects(() => h.auth.smsLogin('123', '123456'), /11 位手机号/);
 });
 
-test('官方网页登录兜底：不列为独立登录方式，但可在手机号页打开并校验会话', async () => {
+test('官方手机号登录：打开移动版官方登录页并校验会话', async () => {
   const h = makeHarness({
     webSession: {
       url: 'https://music.163.com/',
@@ -566,15 +567,15 @@ test('官方网页登录兜底：不列为独立登录方式，但可在手机�
   });
   assert.deepEqual(
     h.auth.getLoginMethods().map((m) => m.id),
-    ['qr', 'sms'],
-    '网页登录只能作为手机号页兜底，不能重新出现独立 tab',
+    ['qr', 'web'],
   );
   const session = await h.auth.webLogin();
   assert.equal(session.userId, '123456');
   assert.equal(h.webSessions.length, 1);
-  assert.equal(h.webSessions[0].url, 'https://music.163.com/login');
+  assert.equal(h.webSessions[0].url, 'https://music.163.com/m/login');
   assert.deepEqual(h.webSessions[0].finish, { cookie: 'MUSIC_U' });
-  assert.match(h.webSessions[0].userAgent, /Chrome/);
+  assert.match(h.webSessions[0].userAgent, /iPhone/);
+  assert.match(h.webSessions[0].userAgent, /Mobile/);
   const saved = JSON.parse(await h.secrets.get('session'));
   assert.equal(saved.credentials.MUSIC_U, 'mu-web');
 });
@@ -629,7 +630,7 @@ test('扫码登录：生成 web chainId 二维码（App / 微信）→ 待扫码
   next = { code: 8821, message: '需要行为验证' };
   const risk = await h.auth.pollQrLogin('KEYABC');
   assert.equal(risk.status, 'cancelled');
-  assert.match(risk.message, /手机号验证码/);
+  assert.match(risk.message, /手机号登录/);
   assert.doesNotMatch(risk.message, /网页登录/);
   assert.ok(h.logs.some((l) => l.includes('8821')));
 
