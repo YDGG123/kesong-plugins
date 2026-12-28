@@ -325,9 +325,9 @@ function authError(code) {
 
 test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.5.3');
+  assert.equal(manifest.version, '0.5.4');
   assert.equal(manifest.host, '>=1.0.8 <2.0.0');
-  assert.equal(manifest.permissions.includes('ui.web'), false);
+  assert.equal(manifest.permissions.includes('ui.web'), true, '手机号风控兜底需要打开官方登录网页');
   assert.ok(manifest.permissions.includes('net'));
   assert.ok(manifest.permissions.includes('storage'));
   assert.ok(manifest.permissions.includes('secrets'));
