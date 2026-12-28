@@ -179,6 +179,10 @@ function makeHarness(options = {}) {
     playlistSearchErrorCode: null,
     cdinfo: {},
     cdinfoError: null,
+    qrcLyric: { code: 0, data: { qrc: 1, lyric: '' } },
+    qrcError: null,
+    lrcLyric: '',
+    lrcError: null,
   };
 
   const host = {
@@ -195,6 +199,16 @@ function makeHarness(options = {}) {
           const disstid = String((options.query && options.query.disstid) || '');
           const entry = replies.cdinfo[disstid] || { code: -1, cdnum: 0, cdlist: [] };
           return response(200, entry);
+        }
+        if (urlText.includes('fcg_query_lyric_new.fcg')) {
+          if (replies.lrcError) throw replies.lrcError;
+          return response(200, { lyric: replies.lrcLyric });
+        }
+        if (body && body['music.musichallSong.PlayLyricInfo.GetPlayLyricInfo']) {
+          if (replies.qrcError) throw replies.qrcError;
+          return response(200, {
+            'music.musichallSong.PlayLyricInfo.GetPlayLyricInfo': replies.qrcLyric,
+          });
         }
         if (!urlText.includes('musicu.fcg') && !isSignedFeedback) {
           throw new Error('unexpected network request: ' + url);
@@ -340,12 +354,21 @@ function makeHarness(options = {}) {
       },
       utf8: {
         encode: async (text) => new Uint8Array(Buffer.from(String(text), 'utf8')),
+        decode: async (bytes) => Buffer.from(bytes).toString('utf8'),
+      },
+      zlib: {
+        decompress: async (bytes) => new Uint8Array(
+          require('node:zlib').inflateSync(Buffer.from(bytes)),
+        ),
       },
       hex: {
         encode: async (bytes) => {
           const buf = Buffer.from(bytes);
           return buf.toString('hex');
         },
+        decode: async (text) => new Uint8Array(
+          Buffer.from(String(text).replace(/\s+/g, ''), 'hex'),
+        ),
       },
     },
     crypto: {
@@ -383,6 +406,7 @@ function makeHarness(options = {}) {
   const search = host.sources.registered.capabilities['search@1'];
   const recs = host.sources.registered.capabilities['recommendations@1'];
   const mut = host.sources.registered.capabilities['mutations@1'];
+  const lyrics = host.sources.registered.capabilities['lyrics@1'];
   function pushWsMessage(bytes, opts = {}) {
     const ids = Array.from(wsEvents.connections.keys()).filter((id) => !wsEvents.connections.get(id).closed);
     assert.ok(ids.length > 0, '应有活动的 WebSocket 连接');
@@ -401,7 +425,7 @@ function makeHarness(options = {}) {
     return ids.length ? wsEvents.connections.get(ids[ids.length - 1]) : null;
   }
   return {
-    host, storage, secrets, requests, replies, auth, search, recs, mut,
+    host, storage, secrets, requests, replies, auth, search, recs, mut, lyrics,
     wsEvents, wsConfig, pushWsMessage, activeWsEntry,
   };
 }
@@ -1262,4 +1286,69 @@ test('QQ 公开歌单取曲：匿名 GET 歌单详情、分页切片、HTML 清�
     () => failing.search.getPlaylistTracks({ id: '7039749142' }, 1, 20),
     /网络断了/,
   );
+});
+
+// ---------- 歌词 ----------
+
+const QRC_FIXTURE_HEX = '0c8d67dd3e549974b64ed2680459f13881aa15d10db4cc8324b86311d0d741bd6af5d8724f2b75716c3a763afd2e129571af815a2be76f3587bfba344c3d5807e4a7705fee85ee3a0daa92650811905142f07887e05a5f8424f54f5055a9abdefa66bb033d9ee99f43bb286e01577bbce002e4f40015b0402247f4aa18dbe55db3e6484e589d47ddc6de04ad2bd70e999123941465752d8b53142ee21d7f42ae';
+
+test('歌词：优先请求 QRC 逐字歌词并解密 XML；QRC 为空/失败或缺少 songID 时回退 LRC', async () => {
+  const h = makeHarness();
+  h.replies.qrcLyric = { code: 0, data: { qrc: 1, lyric: QRC_FIXTURE_HEX } };
+  const qrc = await h.lyrics.getLyrics({
+    id: '003aAYrm3GE0Ac',
+    data: { qqSongId: 449205 },
+  });
+  assert.equal(qrc.format, 'qrc');
+  assert.ok(qrc.raw.includes('[0,1000]你(0,500)好(500,500)'));
+  assert.ok(qrc.raw.includes("'QAQ'"), 'XML 实体应反转义');
+  const qrcReq = h.requests.find(
+    (r) => r.body && r.body['music.musichallSong.PlayLyricInfo.GetPlayLyricInfo'],
+  );
+  assert.ok(qrcReq, '应请求 QRC 歌词接口');
+  assert.ok(String(qrcReq.url).includes('musicu.fcg?pcachetime='));
+  assert.deepEqual(
+    qrcReq.body['music.musichallSong.PlayLyricInfo.GetPlayLyricInfo'].param,
+    { crypt: 0, qrc: 1, songID: 449205 },
+  );
+  assert.equal(qrcReq.options.cookies, false);
+  assert.equal(qrcReq.options.json['music.musichallSong.PlayLyricInfo.GetPlayLyricInfo'].method, 'GetPlayLyricInfo');
+
+  // QRC 返回空：回退旧 LRC 接口
+  const emptyQrc = makeHarness();
+  emptyQrc.replies.qrcLyric = { code: 0, data: { qrc: 0, lyric: '' } };
+  emptyQrc.replies.lrcLyric = Buffer.from('[00:05.00]逐行歌词').toString('base64');
+  const lrc = await emptyQrc.lyrics.getLyrics({
+    id: '003aAYrm3GE0Ac',
+    data: { qqSongId: 449205 },
+  });
+  assert.equal(lrc.format, 'lrc');
+  assert.ok(lrc.raw.includes('[00:05.00]逐行歌词'));
+  const lrcReq = emptyQrc.requests.find((r) => String(r.url).includes('fcg_query_lyric_new.fcg'));
+  assert.ok(lrcReq, 'QRC 为空时应回退 LRC');
+  assert.equal(lrcReq.options.query.songmid, '003aAYrm3GE0Ac');
+
+  // 解密失败不能阻断旧 LRC
+  const badQrc = makeHarness();
+  badQrc.replies.qrcLyric = { code: 0, data: { qrc: 1, lyric: 'deadbeef' } };
+  badQrc.replies.lrcLyric = Buffer.from('[00:01.00]兜底').toString('base64');
+  const fallback = await badQrc.lyrics.getLyrics({
+    id: '003aAYrm3GE0Ac',
+    data: { qqSongId: 449205 },
+  });
+  assert.equal(fallback.format, 'lrc');
+  assert.ok(fallback.raw.includes('兜底'));
+
+  // 没有 qqSongId：不请求 QRC，直接走 LRC
+  const noId = makeHarness();
+  noId.replies.lrcLyric = Buffer.from('[00:02.00]仅有 LRC').toString('base64');
+  const onlyLrc = await noId.lyrics.getLyrics({ id: '003aAYrm3GE0Ac' });
+  assert.equal(onlyLrc.format, 'lrc');
+  assert.equal(
+    noId.requests.some((r) => r.body && r.body['music.musichallSong.PlayLyricInfo.GetPlayLyricInfo']),
+    false,
+  );
+
+  assert.equal(await h.lyrics.getLyrics({}), null);
+  assert.equal(await h.lyrics.getLyrics({ data: { qqSongId: 0 } }), null);
 });

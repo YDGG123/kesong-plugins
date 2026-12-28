@@ -325,7 +325,7 @@ function authError(code) {
 
 test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.5.5');
+  assert.equal(manifest.version, '0.5.6');
   assert.equal(manifest.host, '>=1.0.8 <2.0.0');
   assert.equal(manifest.permissions.includes('ui.web'), true, '手机号风控兜底需要打开官方登录网页');
   assert.ok(manifest.permissions.includes('net'));
@@ -875,21 +875,33 @@ test('取流：标准音质不升档；试听片段返回 partial；无地址报
 
 // ---------- 歌词 ----------
 
-test('歌词：返回 LRC；纯音乐/空白返回 null；无需登录', async () => {
+test('歌词：优先返回 YRC；没有 YRC 回退 LRC；纯音乐/空白返回 null；无需登录', async () => {
   const h = makeHarness({
     routes: {
       '/api/song/lyric': (body) => {
         if (body.id === 1002) return { code: 200, lrc: { lyric: '' } };
+        if (body.id === 1003) {
+          return {
+            code: 200,
+            lrc: { lyric: '[00:05.00]逐行' },
+            yrc: { lyric: '[5000,1000](5000,500,0)逐(5500,500,0)行' },
+          };
+        }
         return { code: 200, lrc: { lyric: '[00:00.00]哦\n[00:05.00]歌词' } };
       },
     },
   });
+  const yrc = await h.lyrics.getLyrics({ id: '1003' });
+  assert.equal(yrc.format, 'yrc');
+  assert.ok(yrc.raw.includes('(5000,500,0)逐'));
+  assert.equal(h.calls[0].body.id, 1003);
+  assert.equal(h.calls[0].body.lv, -1);
+  assert.equal(h.calls[0].body.tv, -1);
+  assert.equal(h.calls[0].body.yv, 1);
+  assert.equal(h.calls[0].body.showRole, true);
   const lrc = await h.lyrics.getLyrics({ id: '1001' });
   assert.equal(lrc.format, 'lrc');
   assert.ok(lrc.raw.includes('[00:05.00]歌词'));
-  assert.equal(h.calls[0].body.id, 1001);
-  assert.equal(h.calls[0].body.lv, -1);
-  assert.equal(h.calls[0].body.tv, -1);
   assert.equal(await h.lyrics.getLyrics({ id: '1002' }), null);
   assert.equal(await h.lyrics.getLyrics({}), null);
 });

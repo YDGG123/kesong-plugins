@@ -882,9 +882,13 @@ module.exports.activate = function (host) {
       lv: -1,
       rv: -1,
       kv: -1,
+      yv: 1,
+      showRole: true,
       _nmclfl: 1,
     });
     ensureOk(json, '获取歌词');
+    var yrc = json.yrc && typeof json.yrc.lyric === 'string' ? json.yrc.lyric : '';
+    if (yrc.trim()) return { raw: yrc, format: 'yrc' };
     var lrc = json.lrc && typeof json.lrc.lyric === 'string' ? json.lrc.lyric : '';
     if (!lrc.trim()) return null;
     return { raw: lrc, format: 'lrc' };

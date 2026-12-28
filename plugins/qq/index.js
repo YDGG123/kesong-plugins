@@ -3221,8 +3221,198 @@ module.exports.activate = function (host) {
     }
   }
 
+  // QRC 歌词解密：QQ 音乐私有的类 DES 分组密码（并非标准 DES / 3DES），
+  // 解密顺序为两把 Decode 密钥夹一把 Encode 密钥，再做 zlib 解压。
+  // 算法移植自 qrc-decoder（MIT，apoint123）与 smart-lyric（ISC）的公开实现，
+  // 改写为纯 Uint8Array + 宿主 codec，不依赖 Node Buffer / zlib，来源见 docs/OPEN_SOURCE_REFERENCES.md。
+  var decryptQrc = (function () {
+    var DES_TRANSFORM = [57,49,41,33,25,17,9,1,58,50,42,34,26,18,10,2,59,51,43,35,27,19,11,3,60,52,44,36,63,55,47,39,31,23,15,7,62,54,46,38,30,22,14,6,61,53,45,37,29,21,13,5,28,20,12,4];
+    var DES_ROTATIONS = [1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1];
+    var DES_PERMUTED = [14,17,11,24,1,5,3,28,15,6,21,10,23,19,12,4,26,8,16,7,27,20,13,2,41,52,31,37,47,55,30,40,51,45,33,48,44,49,39,56,34,53,46,42,50,36,29,32];
+    var DES_INITIAL = [58,50,42,34,26,18,10,2,60,52,44,36,28,20,12,4,62,54,46,38,30,22,14,6,64,56,48,40,32,24,16,8,57,49,41,33,25,17,9,1,59,51,43,35,27,19,11,3,61,53,45,37,29,21,13,5,63,55,47,39,31,23,15,7];
+    var DES_FINAL = [40,8,48,16,56,24,64,32,39,7,47,15,55,23,63,31,38,6,46,14,54,22,62,30,37,5,45,13,53,21,61,29,36,4,44,12,52,20,60,28,35,3,43,11,51,19,59,27,34,2,42,10,50,18,58,26,33,1,41,9,49,17,57,25];
+    var DES_PBOX = [16,7,20,21,29,12,28,17,1,15,23,26,5,18,31,10,2,8,24,14,32,27,3,9,19,13,30,6,22,11,4,25];
+    var DES_EXPANSION = [32,1,2,3,4,5,4,5,6,7,8,9,8,9,10,11,12,13,12,13,14,15,16,17,16,17,18,19,20,21,20,21,22,23,24,25,24,25,26,27,28,29,28,29,30,31,32,1];
+    var DES_SBOX = [0x0E,0x00,0x04,0x0F,0x0D,0x07,0x01,0x04,0x02,0x0E,0x0F,0x02,0x0B,0x0D,0x08,0x01,0x03,0x0A,0x0A,0x06,0x06,0x0C,0x0C,0x0B,0x05,0x09,0x09,0x05,0x00,0x03,0x07,0x08,0x04,0x0F,0x01,0x0C,0x0E,0x08,0x08,0x02,0x0D,0x04,0x06,0x09,0x02,0x01,0x0B,0x07,0x0F,0x05,0x0C,0x0B,0x09,0x03,0x07,0x0E,0x03,0x0A,0x0A,0x00,0x05,0x06,0x00,0x0D,0x0F,0x03,0x01,0x0D,0x08,0x04,0x0E,0x07,0x06,0x0F,0x0B,0x02,0x03,0x08,0x04,0x0F,0x09,0x0C,0x07,0x00,0x02,0x01,0x0D,0x0A,0x0C,0x06,0x00,0x09,0x05,0x0B,0x0A,0x05,0x00,0x0D,0x0E,0x08,0x07,0x0A,0x0B,0x01,0x0A,0x03,0x04,0x0F,0x0D,0x04,0x01,0x02,0x05,0x0B,0x08,0x06,0x0C,0x07,0x06,0x0C,0x09,0x00,0x03,0x05,0x02,0x0E,0x0F,0x09,0x0A,0x0D,0x00,0x07,0x09,0x00,0x0E,0x09,0x06,0x03,0x03,0x04,0x0F,0x06,0x05,0x0A,0x01,0x02,0x0D,0x08,0x0C,0x05,0x07,0x0E,0x0B,0x0C,0x04,0x0B,0x02,0x0F,0x08,0x01,0x0D,0x01,0x06,0x0A,0x04,0x0D,0x09,0x00,0x08,0x06,0x0F,0x09,0x03,0x08,0x00,0x07,0x0B,0x04,0x01,0x0F,0x02,0x0E,0x0C,0x03,0x05,0x0B,0x0A,0x05,0x0E,0x02,0x07,0x0C,0x07,0x0D,0x0D,0x08,0x0E,0x0B,0x03,0x05,0x00,0x06,0x06,0x0F,0x09,0x00,0x0A,0x03,0x01,0x04,0x02,0x07,0x08,0x02,0x05,0x0C,0x0B,0x01,0x0C,0x0A,0x04,0x0E,0x0F,0x09,0x0A,0x03,0x06,0x0F,0x09,0x00,0x00,0x06,0x0C,0x0A,0x0B,0x0A,0x07,0x0D,0x0D,0x08,0x0F,0x09,0x01,0x04,0x03,0x05,0x0E,0x0B,0x05,0x0C,0x02,0x07,0x08,0x02,0x04,0x0E,0x02,0x0E,0x0C,0x0B,0x04,0x02,0x01,0x0C,0x07,0x04,0x0A,0x07,0x0B,0x0D,0x06,0x01,0x08,0x05,0x05,0x00,0x03,0x0F,0x0F,0x0A,0x0D,0x03,0x00,0x09,0x0E,0x08,0x09,0x06,0x04,0x0B,0x02,0x08,0x01,0x0C,0x0B,0x07,0x0A,0x01,0x0D,0x0E,0x07,0x02,0x08,0x0D,0x0F,0x06,0x09,0x0F,0x0C,0x00,0x05,0x09,0x06,0x0A,0x03,0x04,0x00,0x05,0x0E,0x03,0x0C,0x0A,0x01,0x0F,0x0A,0x04,0x0F,0x02,0x09,0x07,0x02,0x0C,0x06,0x09,0x08,0x05,0x00,0x06,0x0D,0x01,0x03,0x0D,0x04,0x0E,0x0E,0x00,0x07,0x0B,0x05,0x03,0x0B,0x08,0x09,0x04,0x0E,0x03,0x0F,0x02,0x05,0x0C,0x02,0x09,0x08,0x05,0x0C,0x0F,0x03,0x0A,0x07,0x0B,0x00,0x0E,0x04,0x01,0x0A,0x07,0x01,0x06,0x0D,0x00,0x0B,0x08,0x06,0x0D,0x04,0x0D,0x0B,0x00,0x02,0x0B,0x0E,0x07,0x0F,0x04,0x00,0x09,0x08,0x01,0x0D,0x0A,0x03,0x0E,0x0C,0x03,0x09,0x05,0x07,0x0C,0x05,0x02,0x0A,0x0F,0x06,0x08,0x01,0x06,0x01,0x06,0x04,0x0B,0x0B,0x0D,0x0D,0x08,0x0C,0x01,0x03,0x04,0x07,0x0A,0x0E,0x07,0x0A,0x09,0x0F,0x05,0x06,0x00,0x08,0x0F,0x00,0x0E,0x05,0x02,0x09,0x03,0x02,0x0C,0x0D,0x01,0x02,0x0F,0x08,0x0D,0x04,0x08,0x06,0x0A,0x0F,0x03,0x0B,0x07,0x01,0x04,0x0A,0x0C,0x09,0x05,0x03,0x06,0x0E,0x0B,0x05,0x00,0x00,0x0E,0x0C,0x09,0x07,0x02,0x07,0x02,0x0B,0x01,0x04,0x0E,0x01,0x07,0x09,0x04,0x0C,0x0A,0x0E,0x08,0x02,0x0D,0x00,0x0F,0x06,0x0C,0x0A,0x09,0x0D,0x00,0x0F,0x03,0x03,0x05,0x05,0x06,0x08,0x0B];
+    function BITOF(n) { return (1 << n) >>> 0; }
+    var DES_BITMAP = [];
+    for (var i = 0; i < 64; i++) DES_BITMAP.push(BITOF(31 - (i % 32)));
+    var DES_ROTATION_MASK = [0, 0x80000000, 0xc0000000];
+    var subKeys = [];
+    var tempKey = { low: 0, high: 0 };
+    function uint32(v) { return v >>> 0; }
+    function createSubKey(index) {
+      var sub = subKeys[index], rcnt = DES_ROTATIONS[index];
+      var v6 = tempKey.low & DES_ROTATION_MASK[rcnt];
+      var v7 = tempKey.high & DES_ROTATION_MASK[rcnt];
+      if (rcnt == 1) { v6 = v6 >>> 27; v7 = v7 >>> 27; } else { v6 = v6 >>> 26; v7 = v7 >>> 26; }
+      tempKey.low = uint32(tempKey.low << rcnt) & 0xFFFFFFFF;
+      tempKey.high = uint32(tempKey.high << rcnt) & 0xFFFFFFFF;
+      tempKey.low = uint32(tempKey.low | uint32(v6 & 0xFFFFFFF0));
+      tempKey.high = uint32(tempKey.high | uint32(v7 & 0xFFFFFFF0));
+      for (var i = 0; i < 48; ++i) {
+        var v10 = DES_PERMUTED[i];
+        if (i >= 24) { if (DES_BITMAP[v10 - 29 + 1] & tempKey.high) sub.high = uint32(sub.high | DES_BITMAP[i - 24]); }
+        else if (tempKey.low & DES_BITMAP[v10 - 1]) sub.low = uint32(sub.low | DES_BITMAP[i]);
+      }
+    }
+    function readU32LE(b, o) { return uint32(b[o] | (b[o+1] << 8) | (b[o+2] << 16) | (b[o+3] << 24)); }
+    function writeU32LE(b, o, v) { b[o]=v&255; b[o+1]=(v>>>8)&255; b[o+2]=(v>>>16)&255; b[o+3]=(v>>>24)&255; }
+    function makeFirstKey(key) {
+      var first = { low: readU32LE(key,0), high: readU32LE(key,4) };
+      tempKey.high = tempKey.low = 0;
+      if (!subKeys.length) for (var i = 0; i < 16; ++i) subKeys.push({ low: 0, high: 0 });
+      else for (var i = 0; i < 16; ++i) { subKeys[i].low = 0; subKeys[i].high = 0; }
+      for (var i = 0; i < 28; ++i) {
+        var item = DES_TRANSFORM[i];
+        var got = (item <= 32 ? first.low : first.high) & DES_BITMAP[item - 1];
+        if (got) tempKey.low = uint32(tempKey.low | DES_BITMAP[i]);
+        item = DES_TRANSFORM[i + 28];
+        got = (item <= 32 ? first.low : first.high) & DES_BITMAP[item - 1];
+        if (got) tempKey.high = uint32(tempKey.high | DES_BITMAP[i]);
+      }
+      for (var i = 0; i < 16; ++i) createSubKey(i);
+    }
+    function makeData(data, subKey) {
+      var low = 0, high = 0;
+      var tempHigh = data.high;
+      for (var i = 0; i < 48; ++i) {
+        var mask = DES_BITMAP[DES_EXPANSION[i] - 1];
+        if (i >= 24) { if (mask & tempHigh) high = uint32(high | DES_BITMAP[i - 24]); }
+        else if (mask & tempHigh) low = uint32(low | DES_BITMAP[i]);
+      }
+      low = uint32(low ^ subKey.low); high = uint32(high ^ subKey.high);
+      var buffer = [(low >>> 26) & 0x3F, (low >>> 20) & 0x3F, (low >>> 14) & 0x3f, (low >>> 8) & 0x3f, (high >>> 26) & 0x3F, (high >>> 20) & 0x3F, (high >>> 14) & 0x3f, (high >>> 8) & 0x3f];
+      data.high = 0;
+      var byteIndex = 0;
+      for (var i = 0; i < 448; i += 64, ++byteIndex) data.high = uint32(data.high | DES_SBOX[buffer[byteIndex] + i]) * 16;
+      data.high = uint32(data.high | DES_SBOX[64 * byteIndex + buffer[byteIndex]]);
+      var tmp = 0;
+      for (var i = 0; i < 32; ++i) if (data.high & DES_BITMAP[DES_PBOX[i] - 1]) tmp = uint32(tmp | DES_BITMAP[i]);
+      data.high = uint32(tmp ^ data.low); data.low = tempHigh;
+    }
+    function handleData(type, data) {
+      var low = 0, high = 0;
+      for (var i = 0; i < 64; ++i) {
+        var v5 = DES_INITIAL[i];
+        var mask = (v5 <= 32 ? DES_BITMAP[v5 - 1] & data.low : DES_BITMAP[v5 - 1] & data.high);
+        if (i >= 32) { if (mask) high = uint32(high | DES_BITMAP[i]); }
+        else if (mask) low = uint32(low | DES_BITMAP[i]);
+      }
+      data.low = low; data.high = high;
+      if (type === 0) for (var i = 0; i < 16; ++i) makeData(data, subKeys[i]);
+      if (type === 1) for (var i = 15; i >= 0; --i) makeData(data, subKeys[i]);
+      var tmp = data.low; data.low = data.high; data.high = tmp;
+      low = 0; high = 0;
+      for (var i = 0; i < 64; ++i) {
+        var v5 = DES_FINAL[i];
+        var mask = (v5 <= 32 ? DES_BITMAP[v5 - 1] & data.low : data.high & DES_BITMAP[v5 - 1]);
+        if (i >= 32) { if (mask) high = uint32(high | DES_BITMAP[i]); }
+        else if (mask) low = uint32(low | DES_BITMAP[i]);
+      }
+      data.low = low; data.high = high;
+    }
+    function des(src, key, type) {
+      makeFirstKey(key);
+      for (var i = 0; i < src.byteLength; i += 8) {
+        var data = { low: readU32LE(src, i), high: readU32LE(src, i + 4) };
+        handleData(type, data);
+        writeU32LE(src, i, data.low); writeU32LE(src, i + 4, data.high);
+      }
+    }
+    function keyBytes(s) { var b = new Uint8Array(8); for (var i=0;i<8;i++) b[i]=s.charCodeAt(i); return b; }
+    var K1=keyBytes('!@#)(NHL'), K2=keyBytes('123ZXC!@'), K3=keyBytes('!@#)(*$%');
+    return async function decryptQrc(hex) {
+      var clean = String(hex || '').replace(/\s+/g, '');
+      var bytes = await host.codec.hex.decode(clean);
+      if (!bytes || bytes.byteLength === 0 || bytes.byteLength % 8 !== 0) {
+        throw new Error('QRC 密文长度异常');
+      }
+      des(bytes, K1, 1);
+      des(bytes, K2, 0);
+      des(bytes, K3, 1);
+      var inflated = await host.codec.zlib.decompress(bytes);
+      return host.codec.utf8.decode(inflated);
+    };
+  })();
+
+  function decodeXmlEntities(text) {
+    return String(text)
+      .replace(/&#x([0-9a-fA-F]+);/g, function (_, hex) {
+        return String.fromCodePoint(parseInt(hex, 16));
+      })
+      .replace(/&#(\d+);/g, function (_, dec) {
+        return String.fromCodePoint(parseInt(dec, 10));
+      })
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&amp;/g, '&');
+  }
+
+  function extractQrcText(xml) {
+    if (typeof xml !== 'string' || !xml.trim()) return null;
+    var raw = '';
+    var doubleQuoted = /LyricContent="([\s\S]*?)"/.exec(xml);
+    if (doubleQuoted) raw = doubleQuoted[1];
+    else {
+      var singleQuoted = /LyricContent='([\s\S]*?)'/.exec(xml);
+      if (singleQuoted) raw = singleQuoted[1];
+    }
+    if (!raw && /^\s*\[\d+,\d+\]/.test(xml)) raw = xml;
+    if (!raw) return null;
+    var text = decodeXmlEntities(raw).replace(/^\uFEFF/, '');
+    return text.trim() ? text : null;
+  }
+
+  async function fetchQrcLyric(songId) {
+    var res;
+    try {
+      res = await host.net.fetch(MUSICU + '?pcachetime=1675229492', {
+        method: 'POST',
+        headers: { 'User-Agent': UA_BROWSER, 'Content-Type': 'application/json', 'Referer': REFERER },
+        json: {
+          'music.musichallSong.PlayLyricInfo.GetPlayLyricInfo': {
+            method: 'GetPlayLyricInfo',
+            module: 'music.musichallSong.PlayLyricInfo',
+            param: { crypt: 0, qrc: 1, songID: songId }
+          }
+        },
+        timeout: 12000,
+        cookies: false
+      });
+    } catch (e) {
+      return null;
+    }
+    if (!res || !res.ok) return null;
+    var body;
+    try {
+      body = await res.json();
+    } catch (e) {
+      return null;
+    }
+    var info = body && body['music.musichallSong.PlayLyricInfo.GetPlayLyricInfo'];
+    if (!info || asInt(info.code) !== 0) return null;
+    var data = info.data || {};
+    var hex = typeof data.lyric === 'string' ? data.lyric : '';
+    if (!hex.trim()) return null;
+    var xml;
+    try {
+      xml = await decryptQrc(hex);
+    } catch (e) {
+      return null;
+    }
+    return extractQrcText(xml);
+  }
+
   async function getLyrics(song) {
     var ref = String((song && song.id) || '').trim();
+    var songId = asInt(song && song.data && song.data.qqSongId);
+    if (songId > 0) {
+      var qrcText = await fetchQrcLyric(songId);
+      if (qrcText) return { raw: qrcText, format: 'qrc' };
+    }
     if (!ref) return null;
     var res = await host.net.fetch(LYRIC, {
       query: {

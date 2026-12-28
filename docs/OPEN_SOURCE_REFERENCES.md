@@ -31,6 +31,8 @@
 | 腾讯 QQ 音乐开放平台文档 | <https://developer.y.qq.com/docs/edge_harmony#/feature/openApi> | 官方公开文档 | 猜你喜欢为个性化推荐流、请求间隔不低于 500ms 的行为约束 |
 | musicdl（`CharlesPikachu`） | <https://github.com/CharlesPikachu/musicdl> | PolyForm Noncommercial 1.0.0 | QQ 音乐歌单搜索（`music.search.SearchCgiService` / `DoSearchForQQMusicMobile`，`search_type:3`，`item_songlist` 字段）与公开歌单详情（`fcg_ucc_getcdinfo_byids_cp.fcg`）协议字段调研；仅核对协议，未复用源码 |
 | uta QQ 协议笔记 | <https://docs.rs/crate/uta/0.1.1/source/docs/qq-protocol.md> | 文档参考（Rust crate 源码文档） | QQ 音乐歌单搜索与公开歌单详情接口路径、参数与返回结构交叉核对 |
+| qrc-decoder（`apoint123`） | <https://github.com/apoint123/qrc-decoder> | MIT | QQ 音乐 QRC 逐字歌词接口与私有的类 DES 解密算法、zlib 解压流程；解密实现按其公开源码移植为插件内纯 JS 版本（算法反向工程来源为 SuJiKiNen/LyricDecoder） |
+| smart-lyric | <https://www.npmjs.com/package/smart-lyric> | ISC | QRC 解密与歌词格式解析的交叉验证；仅用于核对算法输出，未复制其歌词解析器 |
 
 ## 三、网易云音乐能力
 
