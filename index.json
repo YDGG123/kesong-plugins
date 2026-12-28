@@ -4,9 +4,9 @@
   "plugins": [
     {
       "id": "kesong-qq",
-      "version": "1.4.4",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-qq-1.4.4.mplugin",
-      "sha256": "79657a1ef495e143edf3d50ce9e2361ad19bfe15c0cf694d93a9a20e3bc1ad27",
+      "version": "1.4.5",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.10/kesong-qq-1.4.5.mplugin",
+      "sha256": "f1db83f4c1d53d903a7f021f5c198c12e6ab127dde434f72411a1547614cc38c",
       "name": "QQ 音乐",
       "author": "可颂",
       "description": "搜索（歌曲与歌单）、vkey 取流、歌词与 QQ 音乐账号（微信扫码 / 手机 QQ 扫码 / QQ 音乐 App 扫码 / 手机号验证码登录、歌单、喜欢、每日推荐、猜你喜欢（听歌模式与音乐风格）、会员、不喜欢同步与云端写入）。"
@@ -58,9 +58,9 @@
     },
     {
       "id": "kesong-netease",
-      "version": "0.5.5",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-netease-0.5.5.mplugin",
-      "sha256": "eeefb85234269989a66d26e61badf9e08fff581ce7f3e2bfd4f2b7f631ed6d5a",
+      "version": "0.5.8",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.10/kesong-netease-0.5.8.mplugin",
+      "sha256": "9b98ab1cc705627c93ac51475d7d9f68886dc644256c503652181ccffe25e7a4",
       "name": "网易云音乐",
       "author": "可颂",
       "description": "扫码（网易云音乐 App / 微信）与官方网页手机号登录、搜索（歌曲与歌单）、取流、歌词、账号歌单、每日推荐、私人漫游（听歌模式与场景）、喜欢与歌单写入、私人漫游与每日推荐反馈。"
