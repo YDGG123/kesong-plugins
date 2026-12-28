@@ -19,6 +19,10 @@ module.exports.activate = function (host) {
   var WEAPI_UA =
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ' +
     'Chrome/124.0.0.0 Safari/537.36';
+  var WEB_LOGIN_URL = 'https://music.163.com/login';
+  var WEB_LOGIN_UA =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    'Chrome/120.0.0.0 Safari/537.36';
   var UA =
     'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
     'Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.1.17.204416';
@@ -545,6 +549,17 @@ module.exports.activate = function (host) {
         host.log.info('网易云短信登录需要安全验证，打开官方验证页');
         return { captchaUrl: captchaUrl, retryAfterMs: 60000 };
       }
+      // 8821/8820（行为验证）与 10004（安全风险）在网页接口上通常没有可交给
+      // 浏览器打开的验证页，改由宿主在手机号 tab 内打开网易云官方网页登录兜底。
+      if (bizCode === 8821 || bizCode === 8820 || bizCode === 10004) {
+        host.log.info('网易云短信登录被风控拦截，改用官方网页登录兜底');
+        return {
+          webLoginRequired: true,
+          message: bizCode === 10004
+            ? '网易云登录存在安全风险，请在官方网页完成登录。'
+            : '网易云要求行为验证，请在官方网页完成登录。',
+        };
+      }
       var loginMsg = smsLoginError(json, bizCode);
       if (bizCode === 301 || bizCode === 302 || bizCode === 401) {
         throw host.sources.error('auth-required', loginMsg);
@@ -562,6 +577,24 @@ module.exports.activate = function (host) {
     if (!normalized) {
       throw host.sources.error('auth-required', '短信登录成功但没拿到网易云凭证，请重试');
     }
+    return await verifyAndBuildSession();
+  }
+
+  async function webLogin() {
+    var res = await host.ui.openWebSession({
+      url: WEB_LOGIN_URL,
+      title: '登录网易云音乐',
+      userAgent: WEB_LOGIN_UA,
+      finish: { cookie: 'MUSIC_U' },
+      timeoutMs: 600000,
+    });
+    var cookies =
+      res && res.cookies && typeof res.cookies === 'object' ? res.cookies : {};
+    if (!asText(cookies.MUSIC_U)) {
+      throw host.sources.error('auth-required', '网页登录没有拿到网易云凭证，请重试');
+    }
+    await applyCookies(cookies);
+    host.log.info('网易云网页登录已拿到 MUSIC_U，正在校验账号');
     return await verifyAndBuildSession();
   }
 
@@ -1341,6 +1374,7 @@ module.exports.activate = function (host) {
         cancelLogin: cancelLogin,
         sendSmsCode: sendSmsCode,
         smsLogin: smsLogin,
+        webLogin: webLogin,
         restoreSession: restoreSession,
         refreshSession: refreshSession,
         logout: logout,

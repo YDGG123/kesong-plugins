@@ -325,7 +325,7 @@ function authError(code) {
 
 test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.5.2');
+  assert.equal(manifest.version, '0.5.3');
   assert.equal(manifest.host, '>=1.0.8 <2.0.0');
   assert.equal(manifest.permissions.includes('ui.web'), false);
   assert.ok(manifest.permissions.includes('net'));
@@ -367,13 +367,14 @@ test('注册的能力与清单 requires 完全一致，且不注册云端不喜�
     'pollQrLogin',
     'sendSmsCode',
     'smsLogin',
+    'webLogin',
     'restoreSession',
     'refreshSession',
     'logout',
   ]) {
     assert.equal(typeof h.auth[fn], 'function', 'auth@1 缺少 ' + fn);
   }
-  assert.equal(h.auth.webLogin, undefined, '网页登录入口应已移除');
+  assert.equal(typeof h.auth.webLogin, 'function', '网页登录只作为手机号页兜底保留');
 });
 
 // ---------- 登录 ----------
@@ -489,12 +490,15 @@ test('短信登录失败：验证码错误、风控 8821、限流、失效与未
   h.routes['/api/w/login/cellphone'] = { code: 503, message: '验证码错误' };
   await assert.rejects(() => h.auth.smsLogin('13800138000', '123456'), /验证码错误/);
   h.routes['/api/w/login/cellphone'] = { code: 8821, message: '需要行为验证' };
-  await assert.rejects(() => h.auth.smsLogin('13800138000', '123456'), /行为验证.*扫码登录/);
+  assert.deepEqual(await h.auth.smsLogin('13800138000', '123456'), {
+    webLoginRequired: true,
+    message: '网易云要求行为验证，请在官方网页完成登录。',
+  });
   h.routes['/api/w/login/cellphone'] = { code: 10004, message: '当前登录存在安全风险，请稍后再试' };
-  await assert.rejects(
-    () => h.auth.smsLogin('13800138000', '123456'),
-    /登录存在安全风险.*扫码登录/,
-  );
+  assert.deepEqual(await h.auth.smsLogin('13800138000', '123456'), {
+    webLoginRequired: true,
+    message: '网易云登录存在安全风险，请在官方网页完成登录。',
+  });
   h.routes['/api/w/login/cellphone'] = {
     code: 10004,
     message: '当前登录存在安全风险，请稍后再试',
@@ -510,9 +514,9 @@ test('短信登录失败：验证码错误、风控 8821、限流、失效与未
     message: '当前登录存在安全风险，请稍后再试',
     data: { securityURL: 'https://evil.example.com/security' },
   };
-  await assert.rejects(
-    () => h.auth.smsLogin('13800138000', '123456'),
-    /登录存在安全风险.*扫码登录/,
+  assert.equal(
+    (await h.auth.smsLogin('13800138000', '123456')).webLoginRequired,
+    true,
   );
   // 登录失败响应里的普通回跳地址（redirectUrl）不是安全验证页，不能弹网页。
   h.routes['/api/w/login/cellphone'] = {
@@ -520,9 +524,9 @@ test('短信登录失败：验证码错误、风控 8821、限流、失效与未
     message: '当前登录存在安全风险，请稍后再试',
     data: { redirectUrl: 'https://music.163.com/login?next=%2Fmember' },
   };
-  await assert.rejects(
-    () => h.auth.smsLogin('13800138000', '123456'),
-    /登录存在安全风险.*扫码登录/,
+  assert.equal(
+    (await h.auth.smsLogin('13800138000', '123456')).webLoginRequired,
+    true,
   );
   // 接口地址直接交给浏览器会得到 403，也不能当成验证页。
   h.routes['/api/w/login/cellphone'] = {
@@ -530,9 +534,9 @@ test('短信登录失败：验证码错误、风控 8821、限流、失效与未
     message: '当前登录存在安全风险，请稍后再试',
     data: { securityURL: 'https://music.163.com/weapi/w/login/cellphone' },
   };
-  await assert.rejects(
-    () => h.auth.smsLogin('13800138000', '123456'),
-    /登录存在安全风险.*扫码登录/,
+  assert.equal(
+    (await h.auth.smsLogin('13800138000', '123456')).webLoginRequired,
+    true,
   );
   h.routes['/api/w/login/cellphone'] = { code: -462, message: '操作频繁' };
   await assert.rejects(
@@ -551,6 +555,28 @@ test('短信登录失败：验证码错误、风控 8821、限流、失效与未
   );
   await assert.rejects(() => h.auth.smsLogin('13800138000', '12a'), /短信中的验证码/);
   await assert.rejects(() => h.auth.smsLogin('123', '123456'), /11 位手机号/);
+});
+
+test('官方网页登录兜底：不列为独立登录方式，但可在手机号页打开并校验会话', async () => {
+  const h = makeHarness({
+    webSession: {
+      url: 'https://music.163.com/',
+      cookies: { MUSIC_U: 'mu-web', __csrf: 'csrf-web', NMTID: 'nmtid-web' },
+    },
+  });
+  assert.deepEqual(
+    h.auth.getLoginMethods().map((m) => m.id),
+    ['qr', 'sms'],
+    '网页登录只能作为手机号页兜底，不能重新出现独立 tab',
+  );
+  const session = await h.auth.webLogin();
+  assert.equal(session.userId, '123456');
+  assert.equal(h.webSessions.length, 1);
+  assert.equal(h.webSessions[0].url, 'https://music.163.com/login');
+  assert.deepEqual(h.webSessions[0].finish, { cookie: 'MUSIC_U' });
+  assert.match(h.webSessions[0].userAgent, /Chrome/);
+  const saved = JSON.parse(await h.secrets.get('session'));
+  assert.equal(saved.credentials.MUSIC_U, 'mu-web');
 });
 
 test('非会员账号不误报会员', async () => {
