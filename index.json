@@ -22,9 +22,9 @@
     },
     {
       "id": "kesong-jbsou",
-      "version": "1.0.2",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-jbsou-1.0.2.mplugin",
-      "sha256": "a3ab0f0c2f8c7c6e3f3e7539b42a254dafa4bb08a330c9a1f10836f1a8ec635b",
+      "version": "1.0.3",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-jbsou-1.0.3.mplugin",
+      "sha256": "6f5f192c41d6187ae8f098edfcae528c52693a16910001dc3495ee4e3b939d43",
       "name": "煎饼搜补源",
       "author": "可颂",
       "description": "QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源解析器。"
@@ -58,12 +58,12 @@
     },
     {
       "id": "kesong-netease",
-      "version": "0.4.0",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-netease-0.4.0.mplugin",
-      "sha256": "696fc136551fed0d011ac26fc45315d0e2a35ebb9142ff934751664111de13ec",
+      "version": "0.5.5",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.9/kesong-netease-0.5.5.mplugin",
+      "sha256": "eeefb85234269989a66d26e61badf9e08fff581ce7f3e2bfd4f2b7f631ed6d5a",
       "name": "网易云音乐",
       "author": "可颂",
-      "description": "扫码 / 网页登录、搜索（歌曲与歌单）、取流、歌词、账号歌单、每日推荐、私人漫游（听歌模式与场景）、喜欢与歌单写入、私人漫游与每日推荐反馈。"
+      "description": "扫码（网易云音乐 App / 微信）与官方网页手机号登录、搜索（歌曲与歌单）、取流、歌词、账号歌单、每日推荐、私人漫游（听歌模式与场景）、喜欢与歌单写入、私人漫游与每日推荐反馈。"
     }
   ]
 }
