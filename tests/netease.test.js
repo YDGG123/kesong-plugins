@@ -325,7 +325,7 @@ function authError(code) {
 
 test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.5.6');
+  assert.equal(manifest.version, '0.5.7');
   assert.equal(manifest.host, '>=1.0.8 <2.0.0');
   assert.equal(manifest.permissions.includes('ui.web'), true, '手机号风控兜底需要打开官方登录网页');
   assert.ok(manifest.permissions.includes('net'));
@@ -594,41 +594,57 @@ test('非会员账号不误报会员', async () => {
   assert.equal(session.avatarUrl, '');
 });
 
-test('扫码登录：生成 web chainId 二维码（App / 微信）→ 待扫码/已扫码/过期/风控 8821/确认成功', async () => {
+test('扫码登录：新版确认登录页 / scanlogin + 链路头回传 + 状态码 -> 确认成功', async () => {
   const h = makeHarness();
   h.routes['/api/login/qrcode/unikey'] = { code: 200, unikey: 'KEYABC' };
   const ticket = await h.auth.createQrLogin();
-  assert.equal(ticket.qrId, 'KEYABC');
+  assert.match(ticket.qrId, /^KEYABC\|v1_unknown-\d{6}_web_login_\d+$/);
   const qrUrl = new URL(ticket.qrText);
-  assert.equal(qrUrl.origin + qrUrl.pathname, 'https://music.163.com/login');
+  assert.equal(qrUrl.origin + qrUrl.pathname, 'https://music.163.com/st/platform/scanlogin');
   assert.equal(qrUrl.searchParams.get('codekey'), 'KEYABC');
-  assert.match(
-    qrUrl.searchParams.get('chainId') || '',
-    /^v1_[0-9A-F]{52}_web_login_\d+$/,
-    'QR 必须带 web chainId，才能与网页登录一致并支持微信扫码',
-  );
-  assert.equal(ticket.pollIntervalMs, 2500);
+  const chainId = qrUrl.searchParams.get('chainId') || '';
+  assert.match(chainId, /^v1_unknown-\d{6}_web_login_\d+$/);
+  assert.equal(qrUrl.searchParams.get('hdw_device'), 'web');
+  assert.equal(qrUrl.searchParams.get('hdw_appid'), 'web');
+  assert.equal(qrUrl.searchParams.get('hitExp'), '1');
+  assert.equal(ticket.pollIntervalMs, 3000);
   assert.equal(ticket.expiresInMs, 300000);
   assert.match(ticket.message, /网易云音乐 App/);
   assert.match(ticket.message, /微信/);
-  assert.equal(h.calls[0].body.type, 3);
+  assert.equal(h.calls[0].crypto, 'weapi');
+  assert.equal(h.calls[0].apiPath, '/api/login/qrcode/unikey');
+  assert.equal(h.calls[0].body.type, 1);
+  assert.equal(h.requests[0].url, 'https://music.163.com/weapi/login/qrcode/unikey');
 
   let next = { code: 801 };
   h.routes['/api/login/qrcode/client/login'] = () => next;
-  assert.equal((await h.auth.pollQrLogin('KEYABC')).status, 'pending');
-  assert.deepEqual(h.calls[1].body.key, 'KEYABC');
-  assert.equal(h.calls[1].body.type, 3);
+  assert.equal((await h.auth.pollQrLogin(ticket.qrId)).status, 'pending');
+  assert.equal(h.calls[1].crypto, 'weapi');
+  assert.equal(h.calls[1].apiPath, '/api/login/qrcode/client/login');
+  assert.equal(h.calls[1].body.key, 'KEYABC');
+  assert.equal(h.calls[1].body.type, 1);
+  assert.equal(h.calls[1].body.noCheckToken, true);
+  assert.equal(h.calls[1].body.ydDeviceToken, '');
+  assert.equal(h.requests[1].opts.headers['X-loginMethod'], 'QrCode');
+  assert.equal(h.requests[1].opts.headers['x-login-chain-id'], chainId);
 
   next = { code: 802 };
-  const scanned = await h.auth.pollQrLogin('KEYABC');
+  const scanned = await h.auth.pollQrLogin(ticket.qrId);
   assert.equal(scanned.status, 'scanned');
   assert.ok(scanned.message);
 
   next = { code: 800 };
-  assert.equal((await h.auth.pollQrLogin('KEYABC')).status, 'expired');
+  assert.equal((await h.auth.pollQrLogin(ticket.qrId)).status, 'expired');
+  next = { code: 810 };
+  assert.equal((await h.auth.pollQrLogin(ticket.qrId)).status, 'expired');
+
+  next = { code: 811 };
+  const cancelled = await h.auth.pollQrLogin(ticket.qrId);
+  assert.equal(cancelled.status, 'cancelled');
+  assert.match(cancelled.message, /取消/);
 
   next = { code: 8821, message: '需要行为验证' };
-  const risk = await h.auth.pollQrLogin('KEYABC');
+  const risk = await h.auth.pollQrLogin(ticket.qrId);
   assert.equal(risk.status, 'cancelled');
   assert.match(risk.message, /手机号登录/);
   assert.doesNotMatch(risk.message, /网页登录/);
@@ -641,7 +657,7 @@ test('扫码登录：生成 web chainId 二维码（App / 微信）→ 待扫码
     h.jar.push({ name: '__csrf', value: 'csrf-qr', domain: '.music.163.com', path: '/' });
     return { code: 803 };
   };
-  const ok = await h.auth.pollQrLogin('KEYABC');
+  const ok = await h.auth.pollQrLogin(ticket.qrId);
   assert.equal(ok.status, 'confirmed');
   assert.equal(ok.session.userId, '123456');
   const musicUs = h.jar.filter((c) => c.name === 'MUSIC_U');
@@ -649,21 +665,34 @@ test('扫码登录：生成 web chainId 二维码（App / 微信）→ 待扫码
   assert.equal(musicUs[0].value, 'mu-qr');
   assert.equal(musicUs[0].domain, 'interface.music.163.com');
   assert.equal(JSON.parse(await h.secrets.get('session')).credentials.MUSIC_U, 'mu-qr');
+  assert.ok(h.logs.some((l) => l.includes('803')));
+
+  // 803 响应体直接带 cookie 字符串时优先使用（不依赖 Set-Cookie 是否已进罐）
+  h.jar.length = 0;
+  h.routes['/api/login/qrcode/client/login'] = () => ({
+    code: 803,
+    cookie: 'MUSIC_U=mu-body; __csrf=csrf-body; NMTID=nmtid-body; Path=/',
+  });
+  const fromBody = await h.auth.pollQrLogin(ticket.qrId);
+  assert.equal(fromBody.status, 'confirmed');
+  assert.equal(JSON.parse(await h.secrets.get('session')).credentials.MUSIC_U, 'mu-body');
+  assert.equal(h.jar.filter((c) => c.name === 'MUSIC_U').length, 1);
 
   // 确认但没拿到凭证
   h.routes['/api/login/qrcode/client/login'] = () => {
     h.jar.length = 0;
     return { code: 803 };
   };
-  await assert.rejects(() => h.auth.pollQrLogin('KEYABC'), authError('auth-required'));
+  await assert.rejects(() => h.auth.pollQrLogin(ticket.qrId), authError('auth-required'));
 
   // 限流与未知错误
   next = { code: -462 };
   h.routes['/api/login/qrcode/client/login'] = () => next;
-  await assert.rejects(() => h.auth.pollQrLogin('KEYABC'), authError('rate-limited'));
+  await assert.rejects(() => h.auth.pollQrLogin(ticket.qrId), authError('rate-limited'));
   h.routes['/api/login/qrcode/client/login'] = () => ({ code: 999, message: '未知状态' });
-  await assert.rejects(() => h.auth.pollQrLogin('KEYABC'), /扫码登录失败/);
+  await assert.rejects(() => h.auth.pollQrLogin(ticket.qrId), /扫码登录失败/);
   await assert.rejects(() => h.auth.pollQrLogin(''), /二维码票据为空/);
+  await assert.rejects(() => h.auth.pollQrLogin('|chain-only'), /二维码票据为空/);
 });
 
 test('恢复登录：凭证有效返回会话；账号接口 301 返回 null；网络错误抛出', async () => {

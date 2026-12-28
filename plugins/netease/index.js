@@ -223,14 +223,21 @@ module.exports.activate = function (host) {
       WEAPI_PUBLIC_KEY,
       { padding: 'none', output: 'hex' },
     );
-    var url = WEAPI_HOST + '/weapi/' + path.replace(/^\/(?:weapi|api)\//, '');
+    var weapiPath = path.replace(/^\//, '').replace(/^(?:weapi|api)\//, '');
+    var url = WEAPI_HOST + '/weapi/' + weapiPath;
+    var headers = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'User-Agent': WEAPI_UA,
+      Referer: 'https://music.163.com/',
+    };
+    if (opts.headers && typeof opts.headers === 'object') {
+      Object.keys(opts.headers).forEach(function (name) {
+        if (opts.headers[name] != null) headers[name] = String(opts.headers[name]);
+      });
+    }
     var res = await host.net.fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': WEAPI_UA,
-        Referer: 'https://music.163.com/',
-      },
+      headers: headers,
       body: 'params=' + encodeURIComponent(params) + '&encSecKey=' + encodeURIComponent(encSecKey),
       timeout: opts.timeout || 15000,
       cookies: opts.cookies !== false,
@@ -370,39 +377,97 @@ module.exports.activate = function (host) {
     ];
   }
 
+  async function newQrChainId() {
+    var bytes = await host.crypto.randomBytes(4);
+    var num =
+      (((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0) % 900000;
+    return 'v1_unknown-' + String(100000 + num) + '_web_login_' + Date.now();
+  }
+
+  function parseAuthCookieString(raw) {
+    var out = {};
+    var parts = asText(raw).split(';');
+    for (var i = 0; i < parts.length; i++) {
+      var part = parts[i].trim();
+      var eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      var name = part.slice(0, eq).trim();
+      if (name === 'MUSIC_U' || name === '__csrf' || name === 'NMTID') {
+        out[name] = part.slice(eq + 1).trim();
+      }
+    }
+    return out;
+  }
+
+  function authCookiesFromQrResponse(json) {
+    var roots = [json, json && json.data, json && json.result];
+    var keys = ['cookie', 'cookies'];
+    for (var i = 0; i < roots.length; i++) {
+      var root = roots[i];
+      if (!root || typeof root !== 'object') continue;
+      for (var j = 0; j < keys.length; j++) {
+        var value = root[keys[j]];
+        if (Array.isArray(value)) value = value.join(';');
+        if (typeof value !== 'string' || !value) continue;
+        var parsed = parseAuthCookieString(value);
+        if (parsed.MUSIC_U) return parsed;
+      }
+    }
+    return null;
+  }
+
+  function splitQrTicket(qrId) {
+    var raw = asText(qrId);
+    var index = raw.lastIndexOf('|');
+    if (index < 0) return { key: raw, chainId: '' };
+    return { key: raw.slice(0, index), chainId: raw.slice(index + 1) };
+  }
+
   async function createQrLogin() {
-    var json = await eapi('/api/login/qrcode/unikey', { type: 3 });
+    // 网页端新版扫码入口：unikey 走 weapi type=1，二维码指向确认登录页 /st/platform/scanlogin。
+    var json = await weapi('/login/qrcode/unikey', { type: 1 });
     if (json && json.code === 8821) {
       throw new Error('网易云获取二维码触发了安全验证，请稍后重试，或改用手机号登录');
     }
     ensureOk(json, '获取登录二维码');
     var key = asText(json.unikey);
     if (!key) throw new Error('网易云没有返回登录二维码，请重试');
-    var deviceId = await ensureDeviceId();
-    var chainId = 'v1_' + deviceId + '_web_login_' + Date.now();
+    var chainId = await newQrChainId();
     return {
-      qrId: key,
+      qrId: key + '|' + chainId,
       qrText:
-        'https://music.163.com/login?codekey=' +
+        'https://music.163.com/st/platform/scanlogin?codekey=' +
         encodeURIComponent(key) +
         '&chainId=' +
-        encodeURIComponent(chainId),
+        encodeURIComponent(chainId) +
+        '&hdw_device=web&hdw_appid=web&hitExp=1',
       expiresInMs: 300000,
-      pollIntervalMs: 2500,
+      pollIntervalMs: 3000,
       message: '使用网易云音乐 App 或微信扫一扫登录',
     };
   }
 
   async function pollQrLogin(qrId) {
-    var key = asText(qrId);
+    var ticket = splitQrTicket(qrId);
+    var key = ticket.key;
     if (!key) throw new Error('二维码票据为空');
-    var json = await eapi('/api/login/qrcode/client/login', { key: key, type: 3 });
+    var headers = { 'X-loginMethod': 'QrCode' };
+    if (ticket.chainId) headers['x-login-chain-id'] = ticket.chainId;
+    var json = await weapi(
+      '/login/qrcode/client/login',
+      { key: key, type: 1, noCheckToken: true, ydDeviceToken: '' },
+      { headers: headers },
+    );
     var code = json && json.code;
     if (code === 801) return { status: 'pending', message: '等待扫码…' };
     if (code === 802) return { status: 'scanned', message: '已扫码，请在手机上确认' };
-    if (code === 800) return { status: 'expired' };
+    if (code === 800 || code === 810) return { status: 'expired' };
+    if (code === 811) {
+      return { status: 'cancelled', message: '已在手机上取消登录，请重新扫码' };
+    }
     if (code === 803) {
-      var normalized = await normalizeAuthCookies(null);
+      host.log.info('网易云扫码登录确认成功（803）');
+      var normalized = await normalizeAuthCookies(authCookiesFromQrResponse(json));
       if (!normalized) {
         throw host.sources.error('auth-required', '登录成功但没拿到网易云凭证，请重试');
       }
