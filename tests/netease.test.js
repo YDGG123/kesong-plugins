@@ -325,7 +325,7 @@ function authError(code) {
 
 test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.5.1');
+  assert.equal(manifest.version, '0.5.2');
   assert.equal(manifest.host, '>=1.0.8 <2.0.0');
   assert.equal(manifest.permissions.includes('ui.web'), false);
   assert.ok(manifest.permissions.includes('net'));
@@ -509,6 +509,26 @@ test('短信登录失败：验证码错误、风控 8821、限流、失效与未
     code: 10004,
     message: '当前登录存在安全风险，请稍后再试',
     data: { securityURL: 'https://evil.example.com/security' },
+  };
+  await assert.rejects(
+    () => h.auth.smsLogin('13800138000', '123456'),
+    /登录存在安全风险.*扫码登录/,
+  );
+  // 登录失败响应里的普通回跳地址（redirectUrl）不是安全验证页，不能弹网页。
+  h.routes['/api/w/login/cellphone'] = {
+    code: 10004,
+    message: '当前登录存在安全风险，请稍后再试',
+    data: { redirectUrl: 'https://music.163.com/login?next=%2Fmember' },
+  };
+  await assert.rejects(
+    () => h.auth.smsLogin('13800138000', '123456'),
+    /登录存在安全风险.*扫码登录/,
+  );
+  // 接口地址直接交给浏览器会得到 403，也不能当成验证页。
+  h.routes['/api/w/login/cellphone'] = {
+    code: 10004,
+    message: '当前登录存在安全风险，请稍后再试',
+    data: { securityURL: 'https://music.163.com/weapi/w/login/cellphone' },
   };
   await assert.rejects(
     () => h.auth.smsLogin('13800138000', '123456'),

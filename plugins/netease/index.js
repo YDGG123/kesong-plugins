@@ -449,7 +449,6 @@ module.exports.activate = function (host) {
       'securityUrl',
       'verifyUrl',
       'verifyURL',
-      'redirectUrl',
     ];
     for (var i = 0; i < roots.length; i++) {
       var root = roots[i];
@@ -459,10 +458,18 @@ module.exports.activate = function (host) {
         if (!value) continue;
         if (value.indexOf('//') === 0) value = 'https:' + value;
         if (
-          /^https:\/\/([a-z0-9-]+\.)*(163\.com|163yun\.com)(\/|$)/i.test(value)
+          !/^https:\/\/([a-z0-9-]+\.)*(163\.com|163yun\.com)(\/|$)/i.test(value)
         ) {
-          return value;
+          continue;
         }
+        // 登录失败响应里可能夹带接口回跳地址（如 redirectUrl）；把 /weapi、/api
+        // 之类接口地址交给浏览器只会得到 403，不能当成安全验证页打开。
+        var path = value
+          .replace(/^https:\/\/[^/]+/i, '')
+          .split('?')[0]
+          .split('#')[0];
+        if (/^\/(?:weapi|eapi|api|wapi)(\/|$)/i.test(path)) continue;
+        return value;
       }
     }
     return '';
