@@ -5,6 +5,12 @@
 module.exports.activate = function (host) {
   var SOURCE_ID = 'netease';
   var EAPI_HOST = 'https://interface.music.163.com';
+  var PC_EAPI_HOST = 'https://interfacepc.music.163.com';
+  var PC_APPVER = '3.1.40.205461';
+  var PC_OSVER = 'Microsoft-Windows-11-Enterprise-Edition-build-26200-64bit';
+  var PC_UA =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    'Chrome/120.0.0.0 Safari/537.36';
   var EAPI_KEY = 'e82ckenh8dichen8';
   var EAPI_SEP = '-36cd479b6b5-';
   var COOKIE_DOMAIN = 'interface.music.163.com';
@@ -260,6 +266,69 @@ module.exports.activate = function (host) {
     return json;
   }
 
+  // 新版 PC 客户端 eapi 通道：扫码登录使用 type=5 与 PC 静态设备参数，
+  // 避免网页端 type=1 扫码在手机确认后被风控（8821）。
+  async function pcEapi(path, data, opts) {
+    opts = opts || {};
+    var deviceId = (await ensureDeviceId()).toLowerCase();
+    var body = Object.assign({}, data || {}, {
+      e_r: false,
+      header: {
+        os: 'pc',
+        appver: PC_APPVER,
+        deviceId: deviceId,
+        requestId: 0,
+        osver: PC_OSVER,
+      },
+    });
+    var text = JSON.stringify(body);
+    var digest = await host.crypto.md5(
+      'nobody' + path + 'use' + text + 'md5forencrypt',
+      'hex',
+    );
+    var plain = path + EAPI_SEP + text + EAPI_SEP + digest;
+    var params = (await host.crypto.aes.encrypt(plain, EAPI_KEY, {
+      mode: 'ecb',
+      output: 'hex',
+    })).toUpperCase();
+    var res = await host.net.fetch(
+      PC_EAPI_HOST + path.replace(/^\/api\//, '/eapi/'),
+      {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': PC_UA,
+          Referer: 'https://music.163.com/',
+          Cookie:
+            'os=pc; appver=' + PC_APPVER + '; deviceId=' + deviceId +
+            '; requestId=0; osver=' + PC_OSVER,
+        },
+        body: 'params=' + params,
+        timeout: opts.timeout || 15000,
+        // 响应里的 Set-Cookie（803 的 MUSIC_U / __csrf）仍交给宿主 Cookie 罐吸收；
+        // 显式 Cookie 头不会与罐内旧登录态混用。
+        cookies: true,
+      },
+    );
+    if (res.status === 429) {
+      throw host.sources.error('rate-limited', '网易云请求太频繁，请稍后再试');
+    }
+    if (!res.ok) {
+      throw host.sources.error('network', '网易云登录请求失败（HTTP ' + res.status + '）');
+    }
+    var json;
+    try {
+      json = await res.json();
+    } catch (e) {
+      throw new Error('网易云登录接口返回格式异常');
+    }
+    if (!json || typeof json !== 'object') {
+      throw new Error('网易云登录接口返回格式异常');
+    }
+    return json;
+  }
+
   // ---------- Cookie 回灌 ----------
 
   async function applyCookies(cookies) {
@@ -377,13 +446,6 @@ module.exports.activate = function (host) {
     ];
   }
 
-  async function newQrChainId() {
-    var bytes = await host.crypto.randomBytes(4);
-    var num =
-      (((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0) % 900000;
-    return 'v1_unknown-' + String(100000 + num) + '_web_login_' + Date.now();
-  }
-
   function parseAuthCookieString(raw) {
     var out = {};
     var parts = asText(raw).split(';');
@@ -423,24 +485,30 @@ module.exports.activate = function (host) {
     return { key: raw.slice(0, index), chainId: raw.slice(index + 1) };
   }
 
+  function isQrRiskCode(code) {
+    return code === 8821 || code === 8810 || code === -462 || code === -460;
+  }
+
   async function createQrLogin() {
-    // 网页端新版扫码入口：unikey 走 weapi type=1，二维码指向确认登录页 /st/platform/scanlogin。
-    var json = await weapi('/login/qrcode/unikey', { type: 1 });
-    if (json && json.code === 8821) {
+    // 新版 PC 客户端扫码协议：interfacepc eapi type=5，二维码指向新版确认页。
+    var json = await pcEapi('/api/login/qrcode/unikey', { type: 5 });
+    var code = json && json.code;
+    if (isQrRiskCode(code)) {
       throw new Error('网易云获取二维码触发了安全验证，请稍后重试，或改用手机号登录');
     }
     ensureOk(json, '获取登录二维码');
     var key = asText(json.unikey);
     if (!key) throw new Error('网易云没有返回登录二维码，请重试');
-    var chainId = await newQrChainId();
+    var deviceId = (await ensureDeviceId()).toLowerCase();
+    var chainId = 'v1_' + deviceId + '_pc_login_' + Date.now();
     return {
-      qrId: key + '|' + chainId,
+      qrId: key,
       qrText:
-        'https://music.163.com/st/platform/scanlogin?codekey=' +
+        'https://st.music.163.com/st/platform/scanlogin?codekey=' +
         encodeURIComponent(key) +
         '&chainId=' +
         encodeURIComponent(chainId) +
-        '&hdw_device=web&hdw_appid=web&hitExp=1',
+        '&hdw_device=pc&hdw_appid=pc&hitExp=1',
       expiresInMs: 300000,
       pollIntervalMs: 3000,
       message: '使用网易云音乐 App 或微信扫一扫登录',
@@ -451,13 +519,7 @@ module.exports.activate = function (host) {
     var ticket = splitQrTicket(qrId);
     var key = ticket.key;
     if (!key) throw new Error('二维码票据为空');
-    var headers = { 'X-loginMethod': 'QrCode' };
-    if (ticket.chainId) headers['x-login-chain-id'] = ticket.chainId;
-    var json = await weapi(
-      '/login/qrcode/client/login',
-      { key: key, type: 1, noCheckToken: true, ydDeviceToken: '' },
-      { headers: headers },
-    );
+    var json = await pcEapi('/api/login/qrcode/client/login', { key: key, type: 5 });
     var code = json && json.code;
     if (code === 801) return { status: 'pending', message: '等待扫码…' };
     if (code === 802) return { status: 'scanned', message: '已扫码，请在手机上确认' };
@@ -474,8 +536,8 @@ module.exports.activate = function (host) {
       var session = await verifyAndBuildSession();
       return { status: 'confirmed', session: session };
     }
-    if (code === 8821) {
-      host.log.warn('网易云扫码登录被风控拦截（8821），引导用户改用手机号登录');
+    if (isQrRiskCode(code)) {
+      host.log.warn('网易云扫码登录被风控拦截（' + code + '），引导用户改用手机号登录');
       return {
         status: 'cancelled',
         message: '网易云风控拦截了扫码登录，请稍后重试或改用手机号登录',

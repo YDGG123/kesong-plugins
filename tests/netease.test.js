@@ -236,19 +236,24 @@ function makeHarness(options = {}) {
         assert.equal(opts.method, 'POST');
         assert.equal(opts.headers['Content-Type'], 'application/x-www-form-urlencoded');
         let parsed;
+        const parsedUrl = new URL(url);
         if (typeof opts.body === 'string' && opts.body.includes('encSecKey=')) {
-          const u = new URL(url);
-          assert.equal(u.origin, 'https://music.163.com');
-          assert.ok(u.pathname.startsWith('/weapi/'));
-          const apiPath = '/api/' + u.pathname.slice('/weapi/'.length);
+          assert.equal(parsedUrl.origin, 'https://music.163.com');
+          assert.ok(parsedUrl.pathname.startsWith('/weapi/'));
+          const apiPath = '/api/' + parsedUrl.pathname.slice('/weapi/'.length);
           assert.ok(rsaInputs.length > 0, 'weapi 请求前必须先做 RSA 加密');
           const rsa = rsaInputs[rsaInputs.length - 1];
           assert.equal(rsa.opts.padding, 'none');
           assert.match(rsa.publicKey, /BEGIN PUBLIC KEY/);
           const body = parseWeapiBody(opts.body, rsa.data);
           parsed = { apiPath, body, crypto: 'weapi' };
+        } else if (parsedUrl.origin === 'https://interfacepc.music.163.com') {
+          assert.ok(parsedUrl.pathname.startsWith('/eapi/'));
+          parsed = parseEapiBody(opts.body);
+          parsed.crypto = 'pc-eapi';
+          parsed.url = parsedUrl;
         } else {
-          assert.equal(new URL(url).origin, 'https://interface.music.163.com');
+          assert.equal(parsedUrl.origin, 'https://interface.music.163.com');
           parsed = parseEapiBody(opts.body);
           parsed.crypto = 'eapi';
         }
@@ -325,7 +330,7 @@ function authError(code) {
 
 test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.5.7');
+  assert.equal(manifest.version, '0.5.8');
   assert.equal(manifest.host, '>=1.0.8 <2.0.0');
   assert.equal(manifest.permissions.includes('ui.web'), true, '手机号风控兜底需要打开官方登录网页');
   assert.ok(manifest.permissions.includes('net'));
@@ -594,39 +599,61 @@ test('非会员账号不误报会员', async () => {
   assert.equal(session.avatarUrl, '');
 });
 
-test('扫码登录：新版确认登录页 / scanlogin + 链路头回传 + 状态码 -> 确认成功', async () => {
+test('扫码登录：新版 PC 协议 type=5 + scanlogin 确认页 + 风控状态 -> 确认成功', async () => {
   const h = makeHarness();
   h.routes['/api/login/qrcode/unikey'] = { code: 200, unikey: 'KEYABC' };
   const ticket = await h.auth.createQrLogin();
-  assert.match(ticket.qrId, /^KEYABC\|v1_unknown-\d{6}_web_login_\d+$/);
+  assert.equal(ticket.qrId, 'KEYABC');
+  const deviceId = h.storage.get('device.v1');
+  assert.match(deviceId, /^[0-9A-F]{52}$/);
   const qrUrl = new URL(ticket.qrText);
-  assert.equal(qrUrl.origin + qrUrl.pathname, 'https://music.163.com/st/platform/scanlogin');
+  assert.equal(qrUrl.origin + qrUrl.pathname, 'https://st.music.163.com/st/platform/scanlogin');
   assert.equal(qrUrl.searchParams.get('codekey'), 'KEYABC');
   const chainId = qrUrl.searchParams.get('chainId') || '';
-  assert.match(chainId, /^v1_unknown-\d{6}_web_login_\d+$/);
-  assert.equal(qrUrl.searchParams.get('hdw_device'), 'web');
-  assert.equal(qrUrl.searchParams.get('hdw_appid'), 'web');
+  assert.match(chainId, new RegExp('^v1_' + deviceId.toLowerCase() + '_pc_login_\\d+$'));
+  assert.equal(qrUrl.searchParams.get('hdw_device'), 'pc');
+  assert.equal(qrUrl.searchParams.get('hdw_appid'), 'pc');
   assert.equal(qrUrl.searchParams.get('hitExp'), '1');
   assert.equal(ticket.pollIntervalMs, 3000);
   assert.equal(ticket.expiresInMs, 300000);
   assert.match(ticket.message, /网易云音乐 App/);
   assert.match(ticket.message, /微信/);
-  assert.equal(h.calls[0].crypto, 'weapi');
+
+  assert.equal(h.calls[0].crypto, 'pc-eapi');
   assert.equal(h.calls[0].apiPath, '/api/login/qrcode/unikey');
-  assert.equal(h.calls[0].body.type, 1);
-  assert.equal(h.requests[0].url, 'https://music.163.com/weapi/login/qrcode/unikey');
+  assert.equal(h.calls[0].body.type, 5);
+  assert.equal(h.calls[0].body.e_r, false);
+  assert.deepEqual(h.calls[0].body.header, {
+    os: 'pc',
+    appver: '3.1.40.205461',
+    deviceId: deviceId.toLowerCase(),
+    requestId: 0,
+    osver: 'Microsoft-Windows-11-Enterprise-Edition-build-26200-64bit',
+  });
+  assert.equal(h.requests[0].url, 'https://interfacepc.music.163.com/eapi/login/qrcode/unikey');
+  assert.equal(
+    h.requests[0].opts.headers.Cookie,
+    'os=pc; appver=3.1.40.205461; deviceId=' + deviceId.toLowerCase() +
+      '; requestId=0; osver=Microsoft-Windows-11-Enterprise-Edition-build-26200-64bit',
+  );
+  assert.equal(h.requests[0].opts.cookies, true);
+
+  // 创建二维码阶段被风控与缺少 unikey
+  h.routes['/api/login/qrcode/unikey'] = { code: 8821 };
+  await assert.rejects(() => h.auth.createQrLogin(), /安全验证.*手机号登录/);
+  h.routes['/api/login/qrcode/unikey'] = { code: 200 };
+  await assert.rejects(() => h.auth.createQrLogin(), /没有返回登录二维码/);
 
   let next = { code: 801 };
   h.routes['/api/login/qrcode/client/login'] = () => next;
   assert.equal((await h.auth.pollQrLogin(ticket.qrId)).status, 'pending');
-  assert.equal(h.calls[1].crypto, 'weapi');
-  assert.equal(h.calls[1].apiPath, '/api/login/qrcode/client/login');
-  assert.equal(h.calls[1].body.key, 'KEYABC');
-  assert.equal(h.calls[1].body.type, 1);
-  assert.equal(h.calls[1].body.noCheckToken, true);
-  assert.equal(h.calls[1].body.ydDeviceToken, '');
-  assert.equal(h.requests[1].opts.headers['X-loginMethod'], 'QrCode');
-  assert.equal(h.requests[1].opts.headers['x-login-chain-id'], chainId);
+  assert.equal(h.calls.at(-1).crypto, 'pc-eapi');
+  assert.equal(h.calls.at(-1).apiPath, '/api/login/qrcode/client/login');
+  assert.equal(h.calls.at(-1).body.key, 'KEYABC');
+  assert.equal(h.calls.at(-1).body.type, 5);
+  assert.equal(h.calls.at(-1).body.header.os, 'pc');
+  assert.equal(h.requests.at(-1).opts.headers['X-loginMethod'], undefined);
+  assert.equal(h.requests.at(-1).opts.headers['x-login-chain-id'], undefined);
 
   next = { code: 802 };
   const scanned = await h.auth.pollQrLogin(ticket.qrId);
@@ -643,15 +670,17 @@ test('扫码登录：新版确认登录页 / scanlogin + 链路头回传 + 状�
   assert.equal(cancelled.status, 'cancelled');
   assert.match(cancelled.message, /取消/);
 
-  next = { code: 8821, message: '需要行为验证' };
-  const risk = await h.auth.pollQrLogin(ticket.qrId);
-  assert.equal(risk.status, 'cancelled');
-  assert.match(risk.message, /手机号登录/);
-  assert.doesNotMatch(risk.message, /网页登录/);
+  // 风控类返回统一收起二维码并引导手机号登录
+  for (const riskCode of [8821, 8810, -462, -460]) {
+    next = { code: riskCode, message: '需要行为验证' };
+    const risk = await h.auth.pollQrLogin(ticket.qrId);
+    assert.equal(risk.status, 'cancelled');
+    assert.match(risk.message, /风控.*手机号登录/);
+    assert.doesNotMatch(risk.message, /网页登录/);
+  }
   assert.ok(h.logs.some((l) => l.includes('8821')));
 
-  // 确认成功：按名清掉旧 Cookie 后回灌单条 hostOnly 到 API host
-  next = { code: 803 };
+  // 确认成功：优先使用响应体 cookie 字符串，按名清掉旧 Cookie 后回灌单条 hostOnly 到 API host
   h.routes['/api/login/qrcode/client/login'] = () => {
     h.jar.push({ name: 'MUSIC_U', value: 'mu-qr', domain: '.music.163.com', path: '/' });
     h.jar.push({ name: '__csrf', value: 'csrf-qr', domain: '.music.163.com', path: '/' });
@@ -686,7 +715,7 @@ test('扫码登录：新版确认登录页 / scanlogin + 链路头回传 + 状�
   await assert.rejects(() => h.auth.pollQrLogin(ticket.qrId), authError('auth-required'));
 
   // 限流与未知错误
-  next = { code: -462 };
+  next = { code: 405 };
   h.routes['/api/login/qrcode/client/login'] = () => next;
   await assert.rejects(() => h.auth.pollQrLogin(ticket.qrId), authError('rate-limited'));
   h.routes['/api/login/qrcode/client/login'] = () => ({ code: 999, message: '未知状态' });
