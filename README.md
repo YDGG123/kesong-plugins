@@ -28,13 +28,13 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 
 | 插件 id | 来源 id | 能力 |
 |---|---|---|
-| `kesong-qq` | `qq` | 搜索（歌曲与歌单）、vkey 取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
+| `kesong-qq` | `qq` | 搜索（歌曲与歌单）、vkey 取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1`、`comments@1`（评论最热 / 最新读取、评论数，发主楼评论、删除自己的评论；点赞与楼中楼首版未接入） |
 | `kesong-qqbackup` | `qqbackup` | QQ 音乐的社区备用音源（cyapi 320K MP3 优先、巡回寺 API M4A AAC 兜底，`foreignSongs: true`） |
 | `kesong-vkeys` | `vkeys` | 已下线；旧 QQ 音乐社区备用音源，由 `kesong-qqbackup` 替代 |
 | `kesong-jbsou` | `jbsou` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-buguyy` | `buguyy` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-mitu` | `mitu` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
-| `kesong-kugou` | `kugou` | 搜索（歌曲与歌单）、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
+| `kesong-kugou` | `kugou` | 搜索（歌曲与歌单）、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1`、`comments@1`（评论最热 / 最新读取、楼层回复、评论数，发评论、回复、删除自己的评论；读取、楼层回复与发主楼已真机验证，回复 1.3.1 修复与删除待复测；点赞首版未接入） |
 | `kesong-netease` | `netease` | 扫码（网易云音乐 App / 微信）与官方网页手机号登录、搜索（歌曲与歌单）、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1`、`comments@1`（评论读取、写入、删除与主楼/楼中楼点赞） |
 
 插件包发布在本仓库 `plugins-v*` 各版本 Release，`index.json` 中的下载地址与 SHA-256 对应其中的 `.mplugin` 文件。
@@ -45,7 +45,7 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 
 可颂音乐 App 与官方插件的整体参考来源、第三方补源与许可说明见 [docs/OPEN_SOURCE_REFERENCES.md](docs/OPEN_SOURCE_REFERENCES.md)。
 
-QQ 音乐插件中四种登录方式、每日推荐 / 猜你喜欢（听歌模式与音乐风格）与「不喜欢」接口的详细来源与许可证说明见 [docs/QQ_LOGIN_SOURCES.md](docs/QQ_LOGIN_SOURCES.md)。
+QQ 音乐插件中四种登录方式、每日推荐 / 猜你喜欢（听歌模式与音乐风格）、「不喜欢」与歌曲评论接口的详细来源与许可证说明见 [docs/QQ_LOGIN_SOURCES.md](docs/QQ_LOGIN_SOURCES.md)。
 
 ## 签名
 

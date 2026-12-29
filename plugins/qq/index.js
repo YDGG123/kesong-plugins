@@ -2600,7 +2600,7 @@ module.exports.activate = function (host) {
   async function qqSongDetail(mid, session) {
     var data = await callMusicu('music.pf_song_detail_svr', 'get_song_detail_yqq', {
       song_type: 0, song_mid: mid
-    }, session.credential);
+    }, session && session.credential ? session.credential : null);
     var track = data && data.track_info && typeof data.track_info === 'object' ? data.track_info : null;
     if (!track) return null;
     return track;
@@ -3439,6 +3439,226 @@ module.exports.activate = function (host) {
     return { raw: text, format: 'lrc' };
   }
 
+  // ---------- 歌曲评论 ----------
+
+  var COMMENT_MAX_LENGTH = 140;
+
+  function commentInvalidError(message) {
+    return host.sources.error('invalid-argument', message);
+  }
+
+  function commentTextLength(text) {
+    var count = 0;
+    for (var i = 0; i < text.length; i++) {
+      var code = text.charCodeAt(i);
+      if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+        var next = text.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) i++;
+      }
+      count++;
+    }
+    return count;
+  }
+
+  function normalizeCommentContent(raw) {
+    var text = typeof raw === 'string' ? raw : '';
+    text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    if (!text) throw commentInvalidError('评论内容不能为空');
+    if (commentTextLength(text) > COMMENT_MAX_LENGTH) {
+      throw commentInvalidError('评论内容最多 ' + COMMENT_MAX_LENGTH + ' 个字');
+    }
+    return text;
+  }
+
+  function commentNonNegInt(value) {
+    var n = intOrNull(value);
+    return n != null && n >= 0 ? n : null;
+  }
+
+  function commentFlag(value) {
+    return value === true || value === 1 || value === '1';
+  }
+
+  async function qqCommentSongId(song, session) {
+    if (!song || typeof song !== 'object') {
+      throw host.sources.error('plugin-error', '歌曲信息不完整');
+    }
+    var d = song.data && typeof song.data === 'object' ? song.data : {};
+    var id = asInt(d.qqSongId);
+    if (id > 0) return id;
+    var resolved = await ensureQqSong(song, session || null);
+    if (resolved && resolved.id > 0) return resolved.id;
+    throw host.sources.error('plugin-error', '暂时找不到这首歌的评论');
+  }
+
+  async function qqCommentReadCall(moduleName, method, param, session) {
+    var credential = session && session.credential ? session.credential : null;
+    try {
+      return await callMusicu(moduleName, method, param, credential, null, 15000);
+    } catch (e) {
+      if (credential && isCredentialRejected(e)) {
+        return await callMusicu(moduleName, method, param, null, null, 15000);
+      }
+      var code = e ? intOrNull(e.qqCode) : null;
+      if (code === 1000) throw authRequired(code, e.qqGlobal);
+      throw e;
+    }
+  }
+
+  async function qqCommentCount(songId) {
+    try {
+      var data = await callMusicu('music.globalComment.CommentCountSrv', 'GetCmCount', {
+        request: { biz_id: String(songId), biz_type: 1, biz_sub_type: 2 }
+      }, null, null, 12000);
+      var response = data && typeof data === 'object' ? data.response : null;
+      var count = response ? commentNonNegInt(response.count) : null;
+      return count;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function qqCommentDto(item, session) {
+    if (!item || typeof item !== 'object') return null;
+    var id = asText(item.CmId);
+    var content = asText(item.Content);
+    if (!id || !content) return null;
+    var avatar = asText(item.Avatar);
+    if (avatar.indexOf('http://') === 0) avatar = 'https://' + avatar.substring(7);
+    var pubTime = intOrNull(item.PubTime);
+    var dto = {
+      id: id,
+      content: content,
+      user: {
+        id: asText(item.EncryptUin),
+        nickname: asText(item.Nick),
+        avatarUrl: avatar
+      },
+      createdAtMs: pubTime != null && pubTime > 0
+        ? (pubTime > 100000000000 ? pubTime : pubTime * 1000)
+        : 0,
+      canDelete: false
+    };
+    var likedCount = commentNonNegInt(item.PraiseNum);
+    if (likedCount != null) dto.likedCount = likedCount;
+    if (item.IsPraised != null) dto.liked = commentFlag(item.IsPraised);
+    var replyCount = commentNonNegInt(item.ReplyCnt);
+    if (replyCount != null) dto.replyCount = replyCount;
+    if (session && commentFlag(item.IsSelf)) dto.canDelete = true;
+    return dto;
+  }
+
+  function parseCommentCursor(cursor) {
+    var text = asText(cursor);
+    if (!text) return { page: 0, last: '' };
+    var idx = text.indexOf('|');
+    if (idx <= 0) return { page: 0, last: '' };
+    var page = asInt(text.substring(0, idx));
+    return {
+      page: page > 0 ? page : 0,
+      last: text.substring(idx + 1)
+    };
+  }
+
+  async function getComments(song, sort, cursor, limit) {
+    var pageSize = Math.max(1, Math.min(50, asInt(limit) || 20));
+    var parsedCursor = parseCommentCursor(cursor);
+    var page = parsedCursor.page;
+    var session = await ensureSession();
+    var songId = await qqCommentSongId(song, session);
+    var isHot = sort !== 'latest';
+    var method = isHot ? 'GetHotCommentList' : 'GetNewCommentList';
+    var param = isHot
+      ? {
+        BizType: 1,
+        BizId: String(songId),
+        LastCommentSeqNo: parsedCursor.last,
+        PageSize: pageSize,
+        PageNum: page,
+        HotType: 1,
+        WithAirborne: 0,
+        PicEnable: 1
+      }
+      : {
+        PageSize: pageSize,
+        PageNum: page,
+        HashTagID: '',
+        BizType: 1,
+        PicEnable: 1,
+        LastCommentSeqNo: parsedCursor.last,
+        SelfSeeEnable: 1,
+        BizId: String(songId),
+        AudioEnable: 1
+      };
+    var countPromise = page === 0 ? qqCommentCount(songId) : Promise.resolve(null);
+    var data = await qqCommentReadCall('music.globalComment.CommentRead', method, param, session);
+    var list = data && typeof data === 'object' ? data.CommentList : null;
+    if (!list || typeof list !== 'object') {
+      throw host.sources.error('plugin-error', '加载评论失败：返回格式异常');
+    }
+    var rawList = Array.isArray(list.Comments) ? list.Comments : [];
+    var items = [];
+    var lastSeq = '';
+    for (var i = 0; i < rawList.length; i++) {
+      var raw = rawList[i];
+      if (raw && typeof raw === 'object') {
+        var seq = asText(raw.SeqNo);
+        if (seq) lastSeq = seq;
+      }
+      var dto = qqCommentDto(raw, session);
+      if (dto) items.push(dto);
+    }
+    var hasMoreFlag = commentFlag(list.HasMore);
+    var nextCursor = hasMoreFlag && lastSeq && rawList.length > 0
+      ? String(page + 1) + '|' + lastSeq
+      : '';
+    var hasMore = nextCursor.length > 0;
+    var listTotal = commentNonNegInt(list.Total);
+    var total = null;
+    if (page === 0) {
+      var counted = await countPromise;
+      total = counted != null ? counted : listTotal;
+    }
+    return {
+      items: items,
+      nextCursor: nextCursor,
+      hasMore: hasMore,
+      total: total
+    };
+  }
+
+  async function postComment(song, content) {
+    var text = normalizeCommentContent(content);
+    var session = await requireSession();
+    var songId = await qqCommentSongId(song, session);
+    var data = await callMusicu('music.globalComment.CommentWriteServer', 'AddComment', {
+      Content: text,
+      BizType: 1,
+      BizId: String(songId)
+    }, session.credential, null, 15000);
+    var subCode = data && typeof data === 'object' ? intOrNull(data.SubCode) : null;
+    if (subCode != null && subCode !== 0) {
+      var msg = data && typeof data === 'object' ? asText(data.Msg) : '';
+      throw host.sources.error('plugin-error', '发表评论失败' + (msg ? '：' + msg : '（' + subCode + '）'));
+    }
+    return { comment: null };
+  }
+
+  async function deleteComment(song, commentId) {
+    var cmId = asText(commentId);
+    if (!cmId) throw commentInvalidError('评论不存在');
+    var session = await requireSession();
+    var data = await callMusicu('music.globalComment.CommentWriteServer', 'DelComment', {
+      CommentId: cmId
+    }, session.credential, null, 15000);
+    var subCode = data && typeof data === 'object' ? intOrNull(data.SubCode) : null;
+    if (subCode != null && subCode !== 0) {
+      var msg = data && typeof data === 'object' ? asText(data.Msg) : '';
+      throw host.sources.error('plugin-error', '删除评论失败' + (msg ? '：' + msg : '（' + subCode + '）'));
+    }
+    return { deleted: true };
+  }
+
   host.sources.register({
     id: SOURCE_ID,
     capabilities: {
@@ -3477,6 +3697,11 @@ module.exports.activate = function (host) {
         getFmOptions: getFmOptions,
         getFmTracks: getFmTracks,
         reportFmFeedback: reportFmFeedback
+      },
+      'comments@1': {
+        getComments: getComments,
+        postComment: postComment,
+        deleteComment: deleteComment
       },
       'mutations@1': {
         likeSong: likeSong,

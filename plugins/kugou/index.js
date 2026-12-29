@@ -2918,6 +2918,487 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
     return null;
   }
 
+  // ---------- 歌曲评论 ----------
+
+  var COMMENT_CODE = 'fc4be23b4e972707f36b8a828a93ba8a';
+  var COMMENT_MAX_LENGTH = 140;
+  var commentResourceCache = {};
+  var commentParentCache = {};
+
+  function commentAuthError() {
+    return host.sources.error('auth-required', '酷狗登录已失效，请重新登录');
+  }
+
+  function commentInvalidError(message) {
+    return host.sources.error('invalid-argument', message);
+  }
+
+  function commentTextLength(text) {
+    var count = 0;
+    for (var i = 0; i < text.length; i++) {
+      var code = text.charCodeAt(i);
+      if (code >= 0xD800 && code <= 0xDBFF && i + 1 < text.length) {
+        var next = text.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) i++;
+      }
+      count++;
+    }
+    return count;
+  }
+
+  function normalizeCommentContent(raw) {
+    var text = typeof raw === 'string' ? raw : '';
+    text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    if (!text) throw commentInvalidError('评论内容不能为空');
+    if (commentTextLength(text) > COMMENT_MAX_LENGTH) {
+      throw commentInvalidError('评论内容最多 ' + COMMENT_MAX_LENGTH + ' 个字');
+    }
+    return text;
+  }
+
+  function commentInt(value) {
+    if (typeof value === 'number' && isFinite(value) && value >= 0) return Math.trunc(value);
+    if (typeof value === 'string' && /^\d+$/.test(value.trim())) return parseInt(value.trim(), 10);
+    return null;
+  }
+
+  function commentTimeMs(value) {
+    var text = asText(value);
+    var m = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})$/.exec(text);
+    if (!m) return 0;
+    return Date.UTC(
+      asInt(m[1]), asInt(m[2]) - 1, asInt(m[3]),
+      asInt(m[4]) - 8, asInt(m[5]), asInt(m[6])
+    );
+  }
+
+  function commentMixSongId(song) {
+    var d = song && song.data && typeof song.data === 'object' ? song.data : {};
+    var id = firstPositiveInt([
+      d.cloudAudioId, d.mixsongid, d.mixSongId, d.mix_song_id, d.album_audio_id
+    ]);
+    return id > 0 ? String(id) : '';
+  }
+
+  function commentHash(song) {
+    var d = song && song.data && typeof song.data === 'object' ? song.data : {};
+    var candidates = [
+      song && song.id,
+      d.hash, d.kugouHash,
+      song && song.ref,
+      d.kugouHqHash, d.kugouSqHash
+    ];
+    for (var i = 0; i < candidates.length; i++) {
+      var value = asText(candidates[i]);
+      if (value && !/^\d+$/.test(value)) return value;
+    }
+    return '';
+  }
+
+  function commentSongTitle(song) {
+    return asText(song && song.title) || '未知歌曲';
+  }
+
+  function commentSongArtists(song) {
+    if (!song || !Array.isArray(song.artists)) return '';
+    var names = [];
+    for (var i = 0; i < song.artists.length; i++) {
+      var item = song.artists[i];
+      var name = item && typeof item === 'object' ? asText(item.name) : asText(item);
+      if (name) names.push(name);
+    }
+    return names.join(' / ');
+  }
+
+  function commentFallbackName(song) {
+    var artist = commentSongArtists(song);
+    var title = commentSongTitle(song);
+    return artist ? artist + ' - ' + title : title;
+  }
+
+  function commentPageNumber(cursor) {
+    var page = asInt(cursor);
+    return page > 0 ? page : 1;
+  }
+
+  function commentFail(what, body) {
+    var deadCode = body && body.err_code != null ? String(body.err_code) : '';
+    if (body && isDeadResponse(body)) throw commentAuthError();
+    if (deadCode === '20017' || deadCode === '20018' || deadCode === '35005') {
+      throw commentAuthError();
+    }
+    var detail = firstText([body && body.msg, body && body.message, body && body.error]);
+    var code = body && body.err_code != null ? body.err_code : (body && body.error_code);
+    var suffix = code != null && String(code) !== '0' && String(code) !== ''
+      ? '（' + code + '）'
+      : '';
+    var message = what + '失败' + suffix + (detail ? '：' + detail : '');
+    if (String(code) === '20028' || /频繁|太快|稍后再试/.test(detail || '')) {
+      throw host.sources.error('rate-limited', message);
+    }
+    throw host.sources.error('plugin-error', message);
+  }
+
+  function commentEnsureOk(body, what) {
+    if (!body || typeof body !== 'object') {
+      throw host.sources.error('plugin-error', what + '失败：没有回包');
+    }
+    if (body.status === 1 || body.err_code === 0 || body.error_code === 0) return;
+    commentFail(what, body);
+  }
+
+  function commentDto(item, session, parentId) {
+    if (!item || typeof item !== 'object') return null;
+    var id = firstText([item.id, item.comment_id]);
+    var content = asText(item.content);
+    if (!id || !content) return null;
+    var userId = firstText([
+      item.user_id,
+      item.udetail && typeof item.udetail === 'object' ? item.udetail.user_id : ''
+    ]);
+    var nickname = asText(item.user_name);
+    var avatar = httpsImage(item.user_pic) || '';
+    var like = item.like && typeof item.like === 'object' ? item.like : {};
+    var likeCount = commentInt(like.count != null ? like.count : like.likenum);
+    var replyRaw = item.reply_num != null ? item.reply_num : item.comments_num;
+    var replyCount = commentInt(replyRaw);
+    var dto = {
+      id: id,
+      content: content,
+      user: {
+        id: userId,
+        nickname: nickname,
+        avatarUrl: avatar
+      },
+      createdAtMs: commentTimeMs(item.addtime),
+      canDelete: false
+    };
+    if (likeCount != null) dto.likedCount = likeCount;
+    if (typeof like.haslike === 'boolean') dto.liked = like.haslike;
+    if (replyCount != null) dto.replyCount = replyCount;
+    var replyNick = firstText([item.puser]);
+    var replyContent = firstText([item.pcontent]);
+    if (replyNick || replyContent) {
+      dto.replyTo = {
+        commentId: asText(item.pid),
+        nickname: replyNick,
+        content: replyContent
+      };
+    }
+    if (session && userId && String(userId) === String(session.userid)) {
+      dto.canDelete = true;
+    }
+    if (parentId) commentParentCache[id] = String(parentId);
+    return dto;
+  }
+
+  function commentStoreResource(mixKey, body, song) {
+    if (!mixKey || !body || typeof body !== 'object') return null;
+    var list = Array.isArray(body.list) ? body.list : [];
+    var first = list.length && list[0] && typeof list[0] === 'object' ? list[0] : {};
+    var specialId = firstText([body.childrenid, first.special_child_id]);
+    if (!specialId) return null;
+    var name = firstText([
+      first.special_child_name,
+      first.song_show_text,
+      body.song_show_text,
+      commentFallbackName(song)
+    ]);
+    var resource = { id: specialId, name: name || commentFallbackName(song) };
+    commentResourceCache[mixKey] = resource;
+    return resource;
+  }
+
+  async function fetchCommentRank(song, mixKey, page, pageSize, sort) {
+    var dev = await loadDevice();
+    var hash = commentHash(song);
+    var query = extend({}, await baseParams(dev), {
+      ver: 10,
+      code: COMMENT_CODE,
+      mixsongid: mixKey,
+      extdata: hash,
+      schash: hash,
+      p: page,
+      pagesize: pageSize,
+      ret_relativity_label: 1,
+      ret_images: 1,
+      hidden_cmt: 1,
+      reply_version: 3
+    });
+    query.signature = await signSorted(ANDROID_SALT, query);
+    var path = sort === 'latest' ? '/r/v1/rank/newest' : '/r/v1/rank/topliked';
+    var body = await requestJson(GW + path, {
+      query: query,
+      headers: {
+        'User-Agent': UA_CONCEPT,
+        'x-router': 'm.comment.service.kugou.com',
+        dfid: dev.dfid,
+        mid: dev.mid,
+        clienttime: String(query.clienttime)
+      },
+      timeout: 15000
+    }, '加载酷狗评论');
+    return body;
+  }
+
+  async function resolveCommentResource(song, mixKey) {
+    var cached = commentResourceCache[mixKey];
+    if (cached && cached.id) return cached;
+    var body;
+    try {
+      body = await fetchCommentRank(song, mixKey, 1, 1, 'latest');
+    } catch (e) {
+      throw e;
+    }
+    commentEnsureOk(body, '获取评论入口');
+    var resource = commentStoreResource(mixKey, body, song);
+    if (!resource || !resource.id) {
+      throw host.sources.error('plugin-error', '暂时拿不到这首歌的评论入口，过会儿再试');
+    }
+    return resource;
+  }
+
+  async function getComments(song, sort, cursor, limit) {
+    var mixKey = commentMixSongId(song);
+    if (!mixKey) {
+      throw host.sources.error('plugin-error', '当前歌曲缺少评论所需的信息');
+    }
+    var pageSize = Math.max(1, Math.min(50, asInt(limit) || 20));
+    var page = commentPageNumber(cursor);
+    var body = await fetchCommentRank(song, mixKey, page, pageSize, sort);
+    commentEnsureOk(body, '加载酷狗评论');
+    var session = await ensureSession();
+    var rawList = Array.isArray(body.list) ? body.list : [];
+    var items = [];
+    for (var i = 0; i < rawList.length; i++) {
+      var dto = commentDto(rawList[i], session, '');
+      if (dto) items.push(dto);
+    }
+    commentStoreResource(mixKey, body, song);
+    var total = commentInt(body.count);
+    if (total == null) total = commentInt(body.combine_count);
+    var hasMore = items.length > 0 && (total != null ? page * pageSize < total : rawList.length >= pageSize);
+    return {
+      items: items,
+      nextCursor: hasMore ? String(page + 1) : '',
+      hasMore: hasMore,
+      total: total
+    };
+  }
+
+  async function getReplies(song, commentId, cursor, limit) {
+    var parentId = asText(commentId);
+    if (!parentId) throw commentInvalidError('回复目标不存在，请刷新评论后再试');
+    var mixKey = commentMixSongId(song);
+    if (!mixKey) {
+      throw host.sources.error('plugin-error', '当前歌曲缺少评论所需的信息');
+    }
+    var pageSize = Math.max(1, Math.min(50, asInt(limit) || 10));
+    var page = commentPageNumber(cursor);
+    var resource = await resolveCommentResource(song, mixKey);
+    var dev = await loadDevice();
+    var query = extend({}, await baseParams(dev), {
+      code: COMMENT_CODE,
+      childrenid: resource.id,
+      tid: parentId,
+      mixsongid: mixKey,
+      need_show_image: 1,
+      p: page,
+      pagesize: pageSize,
+      show_classify: 1,
+      show_hotword_list: 1
+    });
+    query.signature = await signSorted(ANDROID_SALT, query);
+    // 楼层回复列表不能带 comment 路由头，带上会被网关拒绝（Access Deny）。
+    var body = await requestJson(GW + '/mcomment/v1/hot_replylist', {
+      method: 'POST',
+      query: query,
+      headers: {
+        'User-Agent': UA_CONCEPT,
+        dfid: dev.dfid,
+        mid: dev.mid,
+        clienttime: String(query.clienttime)
+      },
+      timeout: 15000
+    }, '加载酷狗回复');
+    commentEnsureOk(body, '加载酷狗回复');
+    var session = await ensureSession();
+    var rawList = Array.isArray(body.list) ? body.list : [];
+    var items = [];
+    for (var i = 0; i < rawList.length; i++) {
+      var dto = commentDto(rawList[i], session, parentId);
+      if (dto) items.push(dto);
+    }
+    var total = commentInt(body.comments_num);
+    var hasMore = items.length > 0 && (total != null ? page * pageSize < total : rawList.length >= pageSize);
+    return {
+      items: items,
+      nextCursor: hasMore ? String(page + 1) : '',
+      hasMore: hasMore,
+      total: total
+    };
+  }
+
+  function commentWriteHeaders(dev, clienttime, session, hasJsonBody) {
+    var headers = {
+      'User-Agent': UA_CONCEPT,
+      'x-router': 'm.comment.service.kugou.com',
+      dfid: dev.dfid,
+      mid: dev.mid,
+      clienttime: String(clienttime)
+    };
+    if (hasJsonBody) headers['Content-Type'] = 'application/json; charset=UTF-8';
+    if (session) {
+      headers.Cookie = 'token=' + session.token + '; userid=' + session.userid +
+        '; dfid=' + dev.dfid + '; KUGOU_API_MID=' + dev.mid;
+    }
+    return headers;
+  }
+
+  async function requireCommentSession() {
+    var session = await ensureSession();
+    if (!session || !session.token || !session.userid) {
+      throw host.sources.error('auth-required', '请先登录酷狗账号');
+    }
+    return session;
+  }
+
+  function commentParamKey(clienttime, mid, extra) {
+    return md5Hex(String(APP_ID) + ANDROID_SALT + String(CONCEPT_CLIENT_VER) +
+      String(clienttime) + mid + (extra || ''));
+  }
+
+  async function postComment(song, content) {
+    var text = normalizeCommentContent(content);
+    var session = await requireCommentSession();
+    var mixKey = commentMixSongId(song);
+    if (!mixKey) {
+      throw host.sources.error('plugin-error', '当前歌曲缺少评论所需的信息');
+    }
+    var resource = await resolveCommentResource(song, mixKey);
+    var dev = await loadDevice();
+    var clienttime = unixNow();
+    var mid = dev.mid;
+    var data = JSON.stringify({
+      data: {
+        content: text,
+        album_audio_id: asInt(mixKey),
+        title: commentSongTitle(song),
+        images: []
+      }
+    });
+    var key = await commentParamKey(clienttime, mid, data);
+    var query = {
+      r: 'commentsv3/add',
+      code: COMMENT_CODE,
+      childrenid: resource.id,
+      childrenname: resource.name,
+      kugouid: String(session.userid),
+      ver: 6,
+      clienttoken: session.token,
+      appid: APP_ID,
+      clientver: CONCEPT_CLIENT_VER,
+      mid: mid,
+      clienttime: clienttime,
+      key: key,
+      uuid: '-',
+      dfid: dev.dfid
+    };
+    var body = await requestJson(GW + '/index.php', {
+      method: 'POST',
+      query: query,
+      body: data,
+      headers: commentWriteHeaders(dev, clienttime, session, true),
+      timeout: 15000
+    }, '发表酷狗评论');
+    commentEnsureOk(body, '发表酷狗评论');
+    return { comment: null };
+  }
+
+  async function postReply(song, commentId, content) {
+    var parentId = asText(commentId);
+    if (!parentId) throw commentInvalidError('回复目标不存在，请刷新评论后再试');
+    var text = normalizeCommentContent(content);
+    var session = await requireCommentSession();
+    var mixKey = commentMixSongId(song);
+    if (!mixKey) {
+      throw host.sources.error('plugin-error', '当前歌曲缺少评论所需的信息');
+    }
+    var resource = await resolveCommentResource(song, mixKey);
+    var dev = await loadDevice();
+    var clienttime = unixNow();
+    var mid = dev.mid;
+    var query = {
+      r: 'commentsv2/reply',
+      code: COMMENT_CODE,
+      childrenid: resource.id,
+      childrenname: resource.name,
+      kugouid: String(session.userid),
+      ver: 6,
+      clienttoken: session.token,
+      appid: APP_ID,
+      clientver: CONCEPT_CLIENT_VER,
+      mid: mid,
+      clienttime: clienttime,
+      key: await commentParamKey(clienttime, mid, ''),
+      uuid: '-',
+      dfid: dev.dfid,
+      extdata: commentHash(song),
+      content: text,
+      tid: parentId,
+      is_t: 1,
+      pid: 0
+    };
+    var body = await requestJson(GW + '/index.php', {
+      method: 'POST',
+      query: query,
+      headers: commentWriteHeaders(dev, clienttime, session, false),
+      timeout: 15000
+    }, '回复酷狗评论');
+    commentEnsureOk(body, '回复酷狗评论');
+    return { comment: null };
+  }
+
+  async function deleteComment(song, commentId) {
+    var cid = asText(commentId);
+    if (!cid) throw commentInvalidError('评论不存在');
+    var session = await requireCommentSession();
+    var mixKey = commentMixSongId(song);
+    if (!mixKey) {
+      throw host.sources.error('plugin-error', '当前歌曲缺少评论所需的信息');
+    }
+    var resource = await resolveCommentResource(song, mixKey);
+    var dev = await loadDevice();
+    var clienttime = unixNow();
+    var mid = dev.mid;
+    var query = {
+      r: 'commentsv2/delcomment',
+      code: COMMENT_CODE,
+      childrenid: resource.id,
+      cid: cid,
+      kugouid: String(session.userid),
+      ver: 6,
+      clienttoken: session.token,
+      appid: APP_ID,
+      clientver: CONCEPT_CLIENT_VER,
+      mid: mid,
+      clienttime: clienttime,
+      key: await commentParamKey(clienttime, mid, ''),
+      uuid: '-',
+      dfid: dev.dfid
+    };
+    if (commentParentCache[cid]) query.tid = commentParentCache[cid];
+    var body = await requestJson(GW + '/index.php', {
+      method: 'GET',
+      query: query,
+      headers: commentWriteHeaders(dev, clienttime, session, false),
+      timeout: 15000
+    }, '删除酷狗评论');
+    commentEnsureOk(body, '删除酷狗评论');
+    delete commentParentCache[cid];
+    return { deleted: true };
+  }
+
   // ---------- 注册能力 ----------
 
   host.sources.register({
@@ -2956,6 +3437,13 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
         getFmChannels: getFmChannels,
         getFmTracks: getFmTracks,
         reportFmFeedback: reportFmFeedback
+      },
+      'comments@1': {
+        getComments: getComments,
+        getReplies: getReplies,
+        postComment: postComment,
+        postReply: postReply,
+        deleteComment: deleteComment
       },
       'mutations@1': {
         likeSong: likeSong,

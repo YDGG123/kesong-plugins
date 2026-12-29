@@ -1,11 +1,11 @@
 # QQ 音乐账号登录与推荐接口来源及许可说明
 
 > 可颂 App 与官方插件的参考来源总览见 [OPEN_SOURCE_REFERENCES.md](OPEN_SOURCE_REFERENCES.md)。
-最后更新：2026-12-25
+最后更新：2026-12-30
 
 本文档用于公开说明可颂音乐中 **QQ 音乐账号登录、每日推荐与私人电台**能力的参考来源、参考范围与许可证信息，适用于：
 
-- 官方插件 `kesong-qq`（`plugins/qq/index.js`）中的微信扫码、手机 QQ 扫码、QQ 音乐 App 扫码、手机号验证码登录，以及每日推荐、猜你喜欢（听歌模式、音乐风格与场景）、不喜欢同步实现（`kesong-qq` 1.4.3）；
+- 官方插件 `kesong-qq`（`plugins/qq/index.js`）中的微信扫码、手机 QQ 扫码、QQ 音乐 App 扫码、手机号验证码登录，以及每日推荐、猜你喜欢（听歌模式、音乐风格与场景）、不喜欢同步与歌曲评论实现（`kesong-qq` 1.5.0）；
 - 可颂音乐宿主（App）中的通用短信登录弹层、应用内隔离网页弹层、腾讯安全验证页入口（`lib/features/plugins/auth/plugin_auth_models.dart`、`plugin_account_manager.dart`、`ui/plugin_login_sheet.dart`），以及 QQ 音乐 App 扫码使用的通用 WebSocket 桥（`lib/features/plugins/capabilities/plugin_websocket.dart`、`host_bridge.dart`、`runtime/plugin_js_glue.dart`）。
 
 相关实现均为独立编写的 Dart / JavaScript 代码；下方开源项目用于确认公开协议流程、接口参数、返回结构与错误码语义，**没有直接复制或翻译其源码文件**。仅包含对第三方公开协议事实与错误码含义的参考。若后续需要直接复用其中代码，应同时遵守对应项目的许可证（尤其是 GPL-3.0 的署名与相同方式共享要求）。
@@ -52,6 +52,17 @@
 - 腾讯《QQ 音乐隐私保护指引》中关于手机号验证码登录及账号绑定的公开说明：<https://privacy.qq.com/document/priview/0b0dc16a0f004a35b77b7fd48a0b125b/?external=true>
 - 手机号登录要求手机号已绑定 QQ / 微信账号；插件不绕过人机验证与风控，遇到 `20276` 时只把腾讯返回的官方 `securityURL` 交给用户手动完成验证。
 
+### 6. 歌曲评论（`comments@1`）
+
+| 项目 | 地址 | 许可证 | 参考内容 |
+| --- | --- | --- | --- |
+| `L-1124/QQMusicApi` | <https://github.com/l-1124/QQMusicApi> | GPL-3.0 | `music.globalComment.CommentRead` 的 `GetHotCommentList` / `GetNewCommentList`（`BizType`、`BizId`、`PageSize`、`PageNum`、`LastCommentSeqNo` 取上一页最后一条 `SeqNo`）、`music.globalComment.CommentCountSrv` 的 `GetCmCount`（`request.biz_id / biz_type / biz_sub_type`）、`music.globalComment.CommentWriteServer` 的 `AddComment`（`Content` / `BizType` / `BizId` / `RepliedCmId`）与 `DelComment`（`CommentId`）参数及 `SubCode` 语义；参考 `qqmusic_api/modules/comment.py` 与 `qqmusic_api/models/comment.py` |
+
+- 公开只读接口（热评、最新、评论数与翻页游标）于 2026-12-30 经匿名公网请求核对返回结构；发主楼评论与删除自己的评论已于 2026-12-30 在 VIVO 真机可颂 App 内用真实 QQ 登录账号实测成功（含评论总数刷新与删除后恢复）；楼中楼与点赞协议尚未在真实账号验证，因此首版未注册 `getReplies` / `postReply` / `likeComment`，不猜测未验证的接口。
+- 评论实现由可颂独立编写，未复制原项目源码。
+
+
+
 ## 我们的实现范围
 
 - 插件侧（`kesong-qq` 1.4.3）：
@@ -69,11 +80,12 @@
 - 测试：
   - 插件：`tests/qq-login.test.js`（Node 内置测试运行器，覆盖发码、验证码登录、安全验证、错误码、`loginType` 推断、边界输入，QQ 音乐 App 扫码的二维码创建、MQTT 重定向与订阅、二进制分包、扫码/成功/取消/过期/失败/凭据缺失事件、取消关闭连接、连接重试、重定向上限、非法重定向、订阅拒绝、旧宿主降级与保活 `PINGREQ`，以及不喜欢列表分页/重复条目/游标不前进收尾/结果码报错、签名路请求地址与 `zzc` 签名逐字节校验、Web 账号档案字段与 `g_tk` 计算、信封层错误码与登录失效区分及不喜欢写入参数校验）；
   - 宿主：`test/plugin_auth_test.dart`、`test/plugin_login_ui_test.dart`（安全验证地址校验、验证入口、打开失败提示与验证后重试）、`test/plugin_websocket_test.dart`（WSS/端口/白名单/权限校验、请求头透传、文本与二进制收发、超时、关闭事件、`dispose` 与 8 条连接上限）；
+  - 歌曲评论：插件 `tests/qq-comments.test.js` 覆盖匿名热评 / 最新读取、评论数与总数回退、翻页游标、凭证失效匿名回退、无数字 id 时详情解析、发主楼与删除评论参数和错误码；`tests/kugou-comments.test.js` 覆盖酷狗最热 / 最新、楼层回复、发评 / 回复 / 删除签名与错误映射；
   - 推荐能力：插件 `tests/qq-login.test.js`（共 21 项）覆盖入口声明、每日推荐解析 / 未登录 / 参数 / Cookie、猜你喜欢目录解析与去重 / 默认选中 / 空目录报错、选项校验与 `ext.scene_id` 取歌、选项反馈续批、凭证失效 `1000` 转登录；宿主 `test/plugin_cloud_test.dart`（`getRecommendationEntries`、`getFmOptions` 目录解析 / https 归一化 / 去重 / 默认选中 / 坏数据过滤、`getFmTracks` 选项透传与反馈 JSON `optionId`）、`test/app_flow_test.dart`（QQ 发现页单入口「猜你喜欢」替换私人 FM、点风格直接按选项开播、切回酷狗恢复）、`test/fm_plugin_mode_test.dart`（先展示目录不自动开播、点选开播、重复点不重开、反馈沿用选项、播放中换玩法重开、目录失败降级默认开播与重试、旧插件直接开播、来源透传、切账号停止与频道偏好隔离、未登录文案）。
 
 ## 许可证与更正
 
-- 可颂音乐 App 采用 **GPL-3.0** 开源；官方插件源码与 App 保持同一开源许可体系。上述参考项目中的 MIT / GPL-3.0 许可证均与 GPL-3.0 兼容；但本项目对 `L-1124/QQMusicApi` 与 `SoundIsle` 仅作协议与行为参考（包括 QQ 音乐 App 扫码的 `CreateQRCode` 与 MQTT 5 协议流程），对 `yakult-green-tea/qq-music-api` 的每日推荐 / 猜你喜欢实现与 `bileizhen/CurrentMusicX` 的场景目录协议仅作协议与参数参考并独立重写，未复制其源码。
+- 可颂音乐 App 采用 **GPL-3.0** 开源；官方插件源码与 App 保持同一开源许可体系。上述参考项目中的 MIT / GPL-3.0 许可证均与 GPL-3.0 兼容；但本项目对 `L-1124/QQMusicApi` 与 `SoundIsle` 仅作协议与行为参考（包括 QQ 音乐 App 扫码的 `CreateQRCode` 与 MQTT 5 协议流程、歌曲评论读取与写入参数），对 `yakult-green-tea/qq-music-api` 的每日推荐 / 猜你喜欢实现与 `bileizhen/CurrentMusicX` 的场景目录协议仅作协议与参数参考并独立重写，未复制其源码。
 - 如果权利人认为本文档中的归属、参考范围或许可证描述存在遗漏或错误，请通过项目仓库 Issue 联系，我们会及时更正。
 
 ## 附录：`yakult-green-tea/qq-music-api` 保留的 MIT 许可证

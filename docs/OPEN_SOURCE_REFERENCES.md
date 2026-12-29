@@ -13,7 +13,7 @@
 | 参考项目 | 仓库地址 | 许可证 | 对应能力 |
 | --- | --- | --- | --- |
 | MoeKoeMusic | <https://github.com/MoeKoeMusic/MoeKoeMusic>（原 `iAJue/MoeKoeMusic`） | GPL-2.0 | 早期产品形态，以及酷狗概念版账号、云歌单、歌单增删、每日 VIP 等接口方案调研；最终 Flutter 与插件实现独立重写，未复用源码 |
-| KuGouMusicApi | <https://github.com/MakcRe/KuGouMusicApi> | MIT | 酷狗搜索、歌词、取流、账号歌单、喜欢、私人 FM、每日推荐、概念版身份与设备注册等接口协议与参数结构；歌单搜索（`/v1/search/special`）与公开歌单曲目（`/pubsongs/v2/get_other_list_file_nofilt`）的协议字段参考 |
+| KuGouMusicApi | <https://github.com/MakcRe/KuGouMusicApi> | MIT | 酷狗搜索、歌词、取流、账号歌单、喜欢、私人 FM、每日推荐、概念版身份与设备注册等接口协议与参数结构；歌单搜索（`/v1/search/special`）与公开歌单曲目（`/pubsongs/v2/get_other_list_file_nofilt`）的协议字段参考；歌曲评论读取（`/r/v1/rank/newest`、`/r/v1/rank/topliked`、`/mcomment/v1/hot_replylist`）与写入（`commentsv3/add`、`commentsv2/reply`、`commentsv2/delcomment`，`module/comment_*` 与 `util/helper.js` 的 `signParamsKey`）的协议参考；读取、楼层回复与发主楼已于 2026-12-30 在 VIVO 真机酷狗账号验证，回复 `extdata` 需用原始歌曲 hash（1.3.1 修复，待复测）与删除待下次真机复测 |
 
 ## 二、QQ 音乐能力
 
@@ -21,7 +21,7 @@
 
 | 参考项目 | 仓库地址 | 许可证 | 对应能力 |
 | --- | --- | --- | --- |
-| qq-music-api（`yakult-green-tea`） | <https://github.com/yakult-green-tea/qq-music-api> | MIT | 微信扫码、手机 QQ 扫码、凭证字段、账号资料、歌单、喜欢、会员、云端写入、每日推荐、猜你喜欢；不喜欢列表与增删接口协议 |
+| qq-music-api（`yakult-green-tea`） | <https://github.com/yakult-green-tea/qq-music-api> | MIT | 微信扫码、手机 QQ 扫码、凭证字段、账号资料、歌单、喜欢、会员、云端写入、每日推荐、猜你喜欢；不喜欢列表与增删接口协议；歌曲评论读取（`music.globalComment.CommentRead` 的热评 / 最新与 `CommentCountSrv.GetCmCount`）与写入（`CommentWriteServer.AddComment` / `DelComment`）的协议调研；经匿名只读公网验证及 VIVO 真机 QQ 账号读写 / 删除实测后独立实现 |
 | qq-music-api（`Rain120`，上游原作者） | <https://github.com/Rain120/qq-music-api> | MIT | 上述项目的上游协议整理与原始 MIT 许可证 |
 | QQMusicApi（`L-1124`） | <https://github.com/l-1124/QQMusicApi> | GPL-3.0 | 手机号验证码登录、安全验证流程、QQ 音乐 App 扫码（`CreateQRCode` + MQTT 5）、不喜欢接口参数与字段语义 |
 | SoundIsle | <https://github.com/obsidianplusplus/SoundIsle> | GPL-3.0 | 手机号登录交互、官方安全验证页域名策略、登录态字段推断与错误文案语义 |
