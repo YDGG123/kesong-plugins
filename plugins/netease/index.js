@@ -50,8 +50,25 @@ module.exports.activate = function (host) {
     { id: 'scene:NIGHT_EMO', name: '夜间 emo', hint: '夜深慢慢听', mode: 'SCENE_RCMD', subMode: 'NIGHT_EMO' },
   ];
 
+  // xeapi 写接口（发评论/回复/删除）所需常量，协议按 MFC-Creations/NeteaseCloudMusicApi 核对。
+  var XEAPI_HOST = 'https://interface3.music.163.com';
+  var XEAPI_UA =
+    'NeteaseMusic/9.5.61.260802021928(9005061);Dalvik/2.1.0 (Linux; U; Android 12; HBN-AL00 Build/cd737a2.0)';
+  var XEAPI_APPVER = '9.5.61';
+  var XEAPI_X_APPVER = '9.1.65';
+  var XEAPI_OSVER = '16';
+  var XEAPI_SIGN_KEY =
+    'mUHCwVNWJbunMqAHf5MImuirT6plvs6VSFW62MGHstFQxhBGdEoIhLItH3djc4+FB/OKty3+lL2rGeoFBpVe5g==';
+  var XEAPI_STATIC_KEY_HEX =
+    'ab1d5a430f6bb04a3f01e81ddd72bd916d5ce591248ac128714806d7f8fb1b84';
+  var CHECKTOKEN_URL = 'https://ac.dun.163yun.com/v3/b?pn=YD00000558929251';
+  var COMMENT_MAX_LENGTH = 140;
+
   var sessionCache = null;
   var mutationChain = Promise.resolve();
+  var xeapiKeyCache = null;
+  var xeapiStaticKeyBytes = null;
+  var commentUserIdCache = null;
 
   // ---------- 基础工具 ----------
 
@@ -398,6 +415,7 @@ module.exports.activate = function (host) {
       !!sessionCache && !!session && asText(sessionCache.userId) !== asText(session.userId);
     if (ownerChanged) clearAccountCaches();
     sessionCache = session;
+    commentUserIdCache = asText(session && session.userId) || null;
     try {
       await host.secrets.set('session', JSON.stringify(session));
     } catch (e) {
@@ -745,6 +763,7 @@ module.exports.activate = function (host) {
   }
 
   async function logout() {
+    commentUserIdCache = null;
     sessionCache = null;
     try {
       await host.secrets.remove('session');
@@ -1482,7 +1501,7 @@ module.exports.activate = function (host) {
     return null;
   }
 
-  // ---------- 歌曲评论（只读） ----------
+  // ---------- 歌曲评论（读取） ----------
 
   function commentCursorOffset(cursor) {
     var text = asText(cursor);
@@ -1510,7 +1529,7 @@ module.exports.activate = function (host) {
     );
   }
 
-  function mapComment(raw) {
+  function mapComment(raw, viewerId) {
     if (!raw || typeof raw !== 'object') return null;
     var id = raw.commentId != null ? asText(raw.commentId) : '';
     var content = asText(raw.content);
@@ -1528,6 +1547,7 @@ module.exports.activate = function (host) {
       },
     };
     if (u.userId != null) out.user.id = asText(u.userId);
+    out.canDelete = !!viewerId && asText(u.userId) === viewerId;
     if (raw.likedCount != null) out.likedCount = Math.max(0, asInt(raw.likedCount));
     if (typeof raw.liked === 'boolean') out.liked = raw.liked;
     var replyRaw =
@@ -1551,14 +1571,34 @@ module.exports.activate = function (host) {
     return out;
   }
 
-  function mapCommentList(list) {
+  function mapCommentList(list, viewerId) {
     var out = [];
     if (!Array.isArray(list)) return out;
     for (var i = 0; i < list.length; i++) {
-      var dto = mapComment(list[i]);
+      var dto = mapComment(list[i], viewerId);
       if (dto) out.push(dto);
     }
     return out;
+  }
+
+  async function resolveCommentUserId() {
+    if (commentUserIdCache !== null) return commentUserIdCache;
+    if (sessionCache && asText(sessionCache.userId)) {
+      commentUserIdCache = asText(sessionCache.userId);
+      return commentUserIdCache;
+    }
+    try {
+      var raw = await host.secrets.get('session');
+      if (raw && typeof raw === 'string') {
+        var parsed = JSON.parse(raw);
+        if (parsed && asText(parsed.userId)) {
+          commentUserIdCache = asText(parsed.userId);
+          return commentUserIdCache;
+        }
+      }
+    } catch (e) {}
+    commentUserIdCache = '';
+    return commentUserIdCache;
   }
 
   function commentSongId(song) {
@@ -1588,8 +1628,9 @@ module.exports.activate = function (host) {
       throw host.sources.error('network', '评论加载失败，请检查网络后重试');
     }
     ensureCommentOk(json, '评论');
-    var latest = mapCommentList(json.comments);
-    var hot = mapCommentList(json.hotComments);
+    var viewerId = await resolveCommentUserId();
+    var latest = mapCommentList(json.comments, viewerId);
+    var hot = mapCommentList(json.hotComments, viewerId);
     var items;
     var hasMore = false;
     var nextCursor = '';
@@ -1640,7 +1681,8 @@ module.exports.activate = function (host) {
     }
     ensureCommentOk(json, '回复');
     var data = json.data && typeof json.data === 'object' ? json.data : {};
-    var items = mapCommentList(data.comments);
+    var viewerId = await resolveCommentUserId();
+    var items = mapCommentList(data.comments, viewerId);
     var total = data.totalCount != null ? Math.max(0, asInt(data.totalCount)) : null;
     var hasMore;
     if (data.hasMore != null) {
@@ -1656,6 +1698,589 @@ module.exports.activate = function (host) {
     if (nextCursor) page.nextCursor = nextCursor;
     if (total != null && total > 0) page.total = total;
     return page;
+  }
+
+  // ---------- 歌曲评论（写入：发评论 / 回复 / 删除） ----------
+
+  function formEncode(data) {
+    var parts = [];
+    var obj = data && typeof data === 'object' ? data : {};
+    var keys = Object.keys(obj);
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      var value = obj[key];
+      if (value === undefined || value === null) continue;
+      parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(String(value)));
+    }
+    return parts.join('&');
+  }
+
+  function bytesConcat(parts) {
+    var total = 0;
+    var i;
+    for (i = 0; i < parts.length; i++) total += parts[i].length;
+    var out = new Uint8Array(total);
+    var offset = 0;
+    for (i = 0; i < parts.length; i++) {
+      out.set(parts[i], offset);
+      offset += parts[i].length;
+    }
+    return out;
+  }
+
+  function bytesXorRotate(ciphertext, randomBytes) {
+    var xored = new Uint8Array(ciphertext.length);
+    var i;
+    for (i = 0; i < ciphertext.length; i++) {
+      xored[i] = ciphertext[i] ^ randomBytes[i & 0x0f];
+    }
+    var rot = xored.length ? (randomBytes[0] & 0x0f) % xored.length : 0;
+    return bytesConcat([randomBytes, xored.slice(rot), xored.slice(0, rot)]);
+  }
+
+  async function xeapiStaticKey() {
+    if (!xeapiStaticKeyBytes) {
+      xeapiStaticKeyBytes = await host.codec.hex.decode(XEAPI_STATIC_KEY_HEX);
+    }
+    return xeapiStaticKeyBytes;
+  }
+
+  async function aesEcbEncryptBytes(data, keyBytes) {
+    return await host.crypto.aes.encrypt(data, keyBytes, {
+      mode: 'ecb',
+      output: 'bytes',
+    });
+  }
+
+  async function randomDigits(length) {
+    var bytes = await host.crypto.randomBytes(length);
+    var out = '';
+    for (var i = 0; i < length; i++) out += String(bytes[i] % 10);
+    return out;
+  }
+
+  async function getAntiCheatToken() {
+    var res;
+    try {
+      res = await host.net.fetch(CHECKTOKEN_URL, {
+        method: 'GET',
+        headers: { 'User-Agent': XEAPI_UA },
+        timeout: 10000,
+        cookies: false,
+      });
+    } catch (e) {
+      throw host.sources.error('network', '评论安全校验初始化失败，请检查网络后重试');
+    }
+    if (!res.ok) {
+      throw host.sources.error('network', '评论安全校验初始化失败（HTTP ' + res.status + '）');
+    }
+    var text = await res.text();
+    var match = /null\(\[(\d+),\d+,"([^"]+)"\]\)/.exec(text || '');
+    if (!match || match[1] !== '200' || !match[2]) {
+      throw host.sources.error('network', '评论安全校验初始化失败，请稍后重试');
+    }
+    return match[2];
+  }
+
+  async function ensureXeapiKey(deviceId, forceRefresh) {
+    var now = Date.now();
+    if (
+      !forceRefresh &&
+      xeapiKeyCache &&
+      xeapiKeyCache.publicKey &&
+      xeapiKeyCache.sk &&
+      (!xeapiKeyCache.nextUpdateTime || now < xeapiKeyCache.nextUpdateTime)
+    ) {
+      return xeapiKeyCache;
+    }
+    var nonce = await randomDigits(16);
+    var timestamp = String(now);
+    var signature = await host.crypto.hmac(
+      'sha256',
+      XEAPI_SIGN_KEY,
+      timestamp + nonce,
+      'base64',
+    );
+    var body = formEncode({
+      appVersion: XEAPI_APPVER,
+      currentKeyVersion: '',
+      deviceId: deviceId,
+      nonce: nonce,
+      os: 'android',
+      requestType: 'active',
+      signature: signature,
+      t1: '',
+      t2: '',
+      timestamp: timestamp,
+      uid: '',
+    });
+    var res;
+    try {
+      res = await host.net.fetch('https://interface.music.163.com/api/bsr/sk/get', {
+        method: 'POST',
+        headers: {
+          'User-Agent': XEAPI_UA,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Cookie: 'deviceId=' + encodeURIComponent(deviceId),
+        },
+        body: body,
+        timeout: 10000,
+        cookies: false,
+      });
+    } catch (e) {
+      throw host.sources.error('network', '评论安全校验初始化失败，请检查网络后重试');
+    }
+    if (!res.ok) {
+      throw host.sources.error('network', '评论安全校验初始化失败（HTTP ' + res.status + '）');
+    }
+    var json;
+    try {
+      json = await res.json();
+    } catch (e) {
+      throw host.sources.error('network', '评论安全校验返回格式异常');
+    }
+    if (!json || json.code !== 200 || !json.data || !json.data.encryptedData) {
+      var code = json && json.code;
+      if (isRateLimitedCode(code)) {
+        throw host.sources.error('rate-limited', '网易云要求安全验证或限制了请求，请稍后重试');
+      }
+      throw host.sources.error('network', '评论安全校验初始化失败' + (code != null ? '（' + code + '）' : ''));
+    }
+    var expectedSig = await host.crypto.hmac(
+      'sha256',
+      XEAPI_SIGN_KEY,
+      String(json.data.timestamp || '') + nonce,
+      'base64',
+    );
+    if (json.data.signature && expectedSig !== json.data.signature) {
+      throw host.sources.error('network', '评论安全校验签名校验失败，请稍后重试');
+    }
+    var encrypted = await host.codec.base64.decode(json.data.encryptedData);
+    var staticKey = await xeapiStaticKey();
+    var decrypted = await host.crypto.aes.decrypt(encrypted, staticKey, {
+      mode: 'ecb',
+      output: 'utf8',
+    });
+    var state;
+    try {
+      state = JSON.parse(decrypted);
+    } catch (e) {
+      throw host.sources.error('network', '评论安全校验返回格式异常');
+    }
+    if (!state || !state.publicKey || !state.sk) {
+      throw host.sources.error('network', '评论安全校验返回格式异常');
+    }
+    xeapiKeyCache = {
+      publicKey: String(state.publicKey),
+      version: state.version != null ? state.version : '',
+      sk: String(state.sk),
+      nextUpdateTime: Number(state.nextUpdateTime) || 0,
+    };
+    return xeapiKeyCache;
+  }
+
+  async function xeapiEncrypt(uri, data, keyState, os) {
+    var staticKey = await xeapiStaticKey();
+    var content = formEncode(data);
+    var plainJson = JSON.stringify({ content: content, queryString: 'e_r=true' });
+    var plainBytes = await host.codec.utf8.encode(plainJson);
+    var inner = await aesEcbEncryptBytes(plainBytes, staticKey);
+    var midRandom = await host.crypto.randomBytes(16);
+    var mid = bytesXorRotate(inner, midRandom);
+    var dynamicKey = await host.crypto.randomBytes(16);
+    var cBytes = await aesEcbEncryptBytes(mid, dynamicKey);
+    var C = await host.codec.base64.encode(cBytes, { url: true });
+
+    var peerPublicKey = await host.codec.base64.decode(keyState.publicKey);
+    var privateKey = await host.crypto.randomBytes(32);
+    var ephemeralPublicKey = await host.crypto.x25519.publicKey(privateKey);
+    var sharedSecret = await host.crypto.x25519.sharedSecret(privateKey, peerPublicKey);
+    var zero32 = new Uint8Array(32);
+    var prk = await host.crypto.hmac('sha256', zero32, sharedSecret, 'bytes');
+    var hkdfInfo = bytesConcat([ephemeralPublicKey, new Uint8Array([1])]);
+    var derived = await host.crypto.hmac('sha256', prk, hkdfInfo, 'bytes');
+    var aesKey = derived.slice(0, 16);
+    var iv = await host.crypto.randomBytes(12);
+    var secretText =
+      (await host.codec.base64.encode(dynamicKey)) + '|' + os + '|' + (keyState.sk || '');
+    var secretPlain = await host.codec.utf8.encode(secretText);
+    var secretBox = await host.crypto.aes.encrypt(secretPlain, aesKey, {
+      mode: 'gcm',
+      iv: iv,
+      output: 'bytes',
+    });
+    var S = await host.codec.base64.encode(bytesConcat([ephemeralPublicKey, iv, secretBox]));
+
+    var rPlain = await host.codec.utf8.encode(String(keyState.version) + '|');
+    var rBytes = await aesEcbEncryptBytes(rPlain, staticKey);
+    var R = await host.codec.base64.encode(rBytes);
+    return { C: C, S: S, R: R };
+  }
+
+  async function decodeXeapiResponse(res) {
+    var raw = await res.bytes();
+    var text = '';
+    try {
+      var dec = await host.crypto.aes.decrypt(raw, EAPI_KEY, {
+        mode: 'ecb',
+        output: 'bytes',
+      });
+      if (dec && dec.length >= 2 && dec[0] === 0x1f && dec[1] === 0x8b) {
+        dec = await host.codec.gzip.decompress(dec);
+      }
+      text = await host.codec.utf8.decode(dec);
+    } catch (e) {
+      text = await host.codec.utf8.decode(raw);
+    }
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      throw host.sources.error('network', '网易云接口返回格式异常');
+    }
+  }
+
+  async function xeapi(path, data, opts) {
+    opts = opts || {};
+    var deviceId = await ensureDeviceId();
+    var musicU = asText(await host.net.cookies.get('MUSIC_U'));
+    if (!musicU) {
+      throw host.sources.error('auth-required', '请先登录网易云音乐');
+    }
+    var csrf = asText(await host.net.cookies.get('__csrf'));
+    var nmtid = asText(await host.net.cookies.get('NMTID'));
+    var token = opts.checkToken ? await getAntiCheatToken() : '';
+    var keyState = await ensureXeapiKey(deviceId, false);
+    var encrypted = await xeapiEncrypt(path, data || {}, keyState, 'android');
+    var body = formEncode({ C: encrypted.C, S: encrypted.S, R: encrypted.R });
+    var buildver = String(Math.floor(Date.now() / 1000)).slice(0, 10);
+    var nuid = asText(host.storage.get('nuid.v1', ''));
+    if (!/^[a-f0-9]{32}$/.test(nuid)) {
+      nuid = await randomHex(16);
+      host.storage.set('nuid.v1', nuid);
+    }
+    var wnmcid = asText(host.storage.get('wnmcid.v1', ''));
+    if (!wnmcid) {
+      var letters = 'abcdefghijklmnopqrstuvwxyz';
+      var prefix = '';
+      var rnd = await host.crypto.randomBytes(6);
+      for (var ri = 0; ri < 6; ri++) prefix += letters.charAt(rnd[ri] % 26);
+      wnmcid = prefix + '.' + Date.now() + '.01.0';
+      host.storage.set('wnmcid.v1', wnmcid);
+    }
+    var cookieParts = [
+      'os=android',
+      'appver=' + XEAPI_X_APPVER,
+      'osver=' + XEAPI_OSVER,
+      'deviceId=' + encodeURIComponent(deviceId),
+      'sDeviceId=' + encodeURIComponent(deviceId),
+      'buildver=' + buildver,
+      'channel=netease',
+      '__remember_me=true',
+      'ntes_kaola_ad=1',
+      '_ntes_nuid=' + encodeURIComponent(nuid),
+      '_ntes_nnid=' + encodeURIComponent(nuid + ',' + Date.now()),
+      'WNMCID=' + encodeURIComponent(wnmcid),
+      'WEVNSM=1.0.0',
+      '__csrf=' + encodeURIComponent(csrf),
+      'MUSIC_U=' + encodeURIComponent(musicU),
+    ];
+    var userId = asText(sessionCache && sessionCache.userId);
+    if (userId) cookieParts.push('uid=' + encodeURIComponent(userId));
+    if (nmtid) cookieParts.push('NMTID=' + encodeURIComponent(nmtid));
+    var headers = {
+      'User-Agent': XEAPI_UA,
+      'X-Client-Enc-State': 'ENCRYPTED',
+      'x-aeapi': 'true',
+      'content-type': 'application/x-www-form-urlencoded;charset=utf-8',
+      'x-deviceid': deviceId,
+      'x-os': 'android',
+      'x-osver': XEAPI_OSVER,
+      'x-appver': XEAPI_X_APPVER,
+      'x-sdeviceid': deviceId,
+      'x-buildver': buildver,
+      'x-music-u': musicU,
+      Cookie: cookieParts.join('; '),
+    };
+    if (token) headers['X-antiCheatToken'] = token;
+    var res;
+    try {
+      res = await host.net.fetch(
+        XEAPI_HOST + '/xeapi/' + path.replace(/^\/api\//, ''),
+        {
+          method: 'POST',
+          headers: headers,
+          body: body,
+          timeout: opts.timeout || 20000,
+          cookies: true,
+        },
+      );
+    } catch (e) {
+      throw host.sources.error('network', '评论请求失败，请检查网络后重试');
+    }
+    if (res.status === 429) {
+      throw host.sources.error('rate-limited', '网易云评论请求太频繁，请稍后再试');
+    }
+    if (!res.ok) {
+      throw host.sources.error('network', '网易云评论接口请求失败（HTTP ' + res.status + '）');
+    }
+    return await decodeXeapiResponse(res);
+  }
+
+  function ensureWriteOk(json, what) {
+    var code = json && json.code;
+    if (code === 200) return json;
+    if (code === 301 || code === 302 || code === 401) {
+      throw host.sources.error('auth-required', '发布评论需要先在网易云登录');
+    }
+    if (isRateLimitedCode(code)) {
+      throw host.sources.error('rate-limited', '评论发布太频繁或被安全验证拦截，请稍后再试');
+    }
+    var msg = asText(json && (json.message || json.msg));
+    if (!msg && json && json.data && typeof json.data === 'object') {
+      msg = asText(json.data.message || json.data.msg);
+    }
+    throw new Error(
+      '网易云' + (what || '评论发布') + '失败' +
+      (code != null ? '（' + code + '）' : '') +
+      (msg ? '：' + msg : ''),
+    );
+  }
+
+  function sanitizeCommentContent(content) {
+    var text = String(content == null ? '' : content).replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+    if (!text) {
+      throw host.sources.error('invalid-argument', '评论内容不能为空');
+    }
+    var chars = Array.from ? Array.from(text) : text.split('');
+    if (chars.length > COMMENT_MAX_LENGTH) {
+      throw host.sources.error(
+        'invalid-argument',
+        '评论内容最多 ' + COMMENT_MAX_LENGTH + ' 个字',
+      );
+    }
+    return text;
+  }
+
+  function findCreatedComment(json, viewerId) {
+    if (!json || typeof json !== 'object') return null;
+    var roots = [
+      json.comment,
+      json.data && json.data.comment,
+      json.data && json.data.userComment,
+      json.data,
+    ];
+    for (var i = 0; i < roots.length; i++) {
+      var raw = roots[i];
+      if (!raw || typeof raw !== 'object') continue;
+      if (raw.commentId == null && raw.content == null) continue;
+      var dto = mapComment(raw, viewerId);
+      if (dto && dto.id) return dto;
+    }
+    return null;
+  }
+
+  async function postComment(song, content) {
+    var songId = commentSongId(song);
+    if (!songId) throw new Error('缺少歌曲 id，无法发布评论');
+    var text = sanitizeCommentContent(content);
+    await ensureSession();
+    var json;
+    try {
+      json = await xeapi(
+        '/api/resource/comments/add',
+        {
+          threadId: 'R_SO_4_' + songId,
+          content: text,
+          resourceType: '0',
+          expressionPicId: '-1',
+          bubbleId: '-1',
+        },
+        { checkToken: true, timeout: 20000 },
+      );
+    } catch (err) {
+      if (err && typeof err.code === 'string' && err.code) throw err;
+      throw host.sources.error('network', '评论发布失败，请检查网络后重试');
+    }
+    if (json && json.code === 250) {
+      // xeapi 偶发风控 250 时先校验当前会话是否仍有效，再回退到网页 weapi 发评。
+      host.log.warn('网易云评论 xeapi 返回 250，校验会话后尝试 weapi 回退');
+      var sessionValid = true;
+      try {
+        await verifyAndBuildSession();
+      } catch (err) {
+        if (isAuthError(err)) throw err;
+        sessionValid = false;
+      }
+      if (sessionValid) {
+        var fallbackMusicU = asText(await host.net.cookies.get('MUSIC_U'));
+        var csrf = asText(await host.net.cookies.get('__csrf'));
+        var nmtid = asText(await host.net.cookies.get('NMTID'));
+        var cookieParts = ['os=pc', 'MUSIC_U=' + fallbackMusicU];
+        if (csrf) cookieParts.push('__csrf=' + csrf);
+        if (nmtid) cookieParts.push('NMTID=' + nmtid);
+        try {
+          var fallback = await weapi(
+            '/api/resource/comments/add',
+            { threadId: 'R_SO_4_' + songId, content: text },
+            { headers: { Cookie: cookieParts.join('; ') }, cookies: false, timeout: 20000 },
+          );
+          host.log.info('网易云评论 weapi 回退结果 code=' + (fallback && fallback.code));
+          if (fallback && fallback.code === 200) json = fallback;
+        } catch (err) {
+          // 回退失败时保留 xeapi 的原始错误，便于定位。
+        }
+      }
+    }
+    ensureWriteOk(json, '评论发布');
+    var viewerId = await resolveCommentUserId();
+    return { comment: findCreatedComment(json, viewerId) };
+  }
+
+  async function postReply(song, commentId, content) {
+    var songId = commentSongId(song);
+    var parentId = asText(commentId);
+    if (!songId) throw new Error('缺少歌曲 id，无法回复评论');
+    if (!parentId) throw new Error('缺少评论 id，无法回复');
+    var text = sanitizeCommentContent(content);
+    await ensureSession();
+    var json;
+    try {
+      json = await xeapi(
+        '/api/v1/resource/comments/reply',
+        {
+          threadId: 'R_SO_4_' + songId,
+          commentId: parentId,
+          content: text,
+          resourceType: '0',
+        },
+        { checkToken: true, timeout: 20000 },
+      );
+    } catch (err) {
+      if (err && typeof err.code === 'string' && err.code) throw err;
+      throw host.sources.error('network', '回复发布失败，请检查网络后重试');
+    }
+    ensureWriteOk(json, '回复发布');
+    var viewerId = await resolveCommentUserId();
+    var dto = findCreatedComment(json, viewerId);
+    if (!dto && json && json.data && typeof json.data === 'object') {
+      var data = json.data;
+      var rawReply = {
+        commentId: data.commentId || data.replyId || data.id || '',
+        content: text,
+        time: Math.floor(Date.now() / 1000),
+        user: {
+          userId: viewerId,
+          nickname: sessionCache && sessionCache.nickname ? sessionCache.nickname : '我',
+          avatarUrl: sessionCache && sessionCache.avatarUrl ? sessionCache.avatarUrl : '',
+        },
+        beReplied: [
+          {
+            beRepliedCommentId: parentId,
+            user: { nickname: data.nickname || '' },
+            content: '',
+          },
+        ],
+      };
+      if (!rawReply.commentId) {
+        rawReply.commentId =
+          json.replyId || json.commentId || (json.data && json.data.reply && json.data.reply.id) || '';
+      }
+      if (rawReply.commentId) dto = mapComment(rawReply, viewerId);
+    }
+    return { comment: dto || null };
+  }
+
+  function ensureLikeOk(json) {
+    var code = json && json.code;
+    if (code === 200) return json;
+    if (code === 301 || code === 302 || code === 401) {
+      throw host.sources.error('auth-required', '点赞评论需要先在网易云登录');
+    }
+    if (isRateLimitedCode(code)) {
+      throw host.sources.error('rate-limited', '评论点赞太频繁，请稍后再试');
+    }
+    var msg = asText(json && (json.message || json.msg));
+    if (!msg && json && json.data && typeof json.data === 'object') {
+      msg = asText(json.data.message || json.data.msg);
+    }
+    throw new Error(
+      '网易云评论点赞失败' +
+      (code != null ? '（' + code + '）' : '') +
+      (msg ? '：' + msg : ''),
+    );
+  }
+
+  // 评论点赞/取消点赞：对齐网页端 weapi /api/v1/comment/{like|unlike}，
+  // 登录态 Cookie 保存在 interface.music.163.com 域下，这里显式拼给 music.163.com。
+  async function likeComment(song, commentId, liked) {
+    var songId = commentSongId(song);
+    var cid = asText(commentId);
+    if (!songId) throw new Error('缺少歌曲 id，无法点赞评论');
+    if (!cid) throw new Error('缺少评论 id，无法点赞评论');
+    var want = liked === true;
+    await ensureSession();
+    var musicU = asText(await host.net.cookies.get('MUSIC_U'));
+    if (!musicU) {
+      throw host.sources.error('auth-required', '点赞评论需要先在网易云登录');
+    }
+    var csrf = asText(await host.net.cookies.get('__csrf'));
+    var nmtid = asText(await host.net.cookies.get('NMTID'));
+    var cookieParts = ['os=pc', 'MUSIC_U=' + musicU];
+    if (csrf) cookieParts.push('__csrf=' + csrf);
+    if (nmtid) cookieParts.push('NMTID=' + nmtid);
+    var json;
+    try {
+      json = await weapi(
+        '/api/v1/comment/' + (want ? 'like' : 'unlike'),
+        {
+          threadId: 'R_SO_4_' + songId,
+          commentId: cid,
+        },
+        {
+          headers: { Cookie: cookieParts.join('; ') },
+          cookies: false,
+          timeout: 15000,
+        },
+      );
+    } catch (err) {
+      if (err && typeof err.code === 'string' && err.code) throw err;
+      throw host.sources.error('network', '评论点赞失败，请检查网络后重试');
+    }
+    ensureLikeOk(json);
+    var data = json && json.data && typeof json.data === 'object' ? json.data : json;
+    var out = {
+      liked: typeof data.liked === 'boolean' ? data.liked : want,
+    };
+    var countRaw = data.likedCount != null ? data.likedCount : (json && json.likedCount);
+    if (countRaw != null) {
+      var count = asInt(countRaw);
+      if (count >= 0) out.likedCount = count;
+    }
+    return out;
+  }
+
+  async function deleteComment(song, commentId) {
+    var songId = commentSongId(song);
+    var cid = asText(commentId);
+    if (!songId) throw new Error('缺少歌曲 id，无法删除评论');
+    if (!cid) throw new Error('缺少评论 id，无法删除评论');
+    await ensureSession();
+    var json;
+    try {
+      json = await xeapi(
+        '/api/resource/comments/delete',
+        {
+          commentId: cid,
+          threadId: 'R_SO_4_' + songId,
+        },
+        { checkToken: false, timeout: 15000 },
+      );
+    } catch (err) {
+      if (err && typeof err.code === 'string' && err.code) throw err;
+      throw host.sources.error('network', '删除评论失败，请检查网络后重试');
+    }
+    ensureWriteOk(json, '删除评论');
+    return { deleted: true };
   }
 
   // ---------- 注册 ----------
@@ -1678,6 +2303,10 @@ module.exports.activate = function (host) {
       'comments@1': {
         getComments: getComments,
         getReplies: getReplies,
+        postComment: postComment,
+        postReply: postReply,
+        deleteComment: deleteComment,
+        likeComment: likeComment,
       },
       'auth@1': {
         getLoginMethods: getLoginMethods,

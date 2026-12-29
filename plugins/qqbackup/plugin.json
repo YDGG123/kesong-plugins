@@ -1,0 +1,35 @@
+{
+  "plugin": 1,
+  "id": "kesong-qqbackup",
+  "name": "QQ 音乐补源",
+  "version": "1.0.0",
+  "host": ">=1.0.3 <2.0.0",
+  "main": "index.js",
+  "author": "可颂",
+  "description": "可颂官方纯音源插件：通过 cyapi 与巡回寺 API 为 QQ 音乐补会员曲与下架曲地址，优先 320K MP3，失败时回退 M4A AAC，不含无损。",
+  "homepage": "https://github.com/YDGG123/kesong",
+  "permissions": [
+    "net"
+  ],
+  "hosts": [
+    "cyapi.top",
+    "api.xunhuisi.store",
+    "*.qqmusic.qq.com",
+    "*.stream.qqmusic.qq.com",
+    "ws.stream.qqmusic.qq.com",
+    "isure.stream.qqmusic.qq.com",
+    "isure6.stream.qqmusic.qq.com",
+    "dl.stream.qqmusic.qq.com"
+  ],
+  "sources": [
+    {
+      "id": "qqbackup",
+      "name": "QQ备源",
+      "shortName": "QQ备源",
+      "color": "#4B8BFF",
+      "requires": [
+        "playback.audio@1"
+      ]
+    }
+  ]
+}

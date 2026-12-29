@@ -598,3 +598,148 @@ test('煎饼搜：目标标注 Live 时不会用普通版顶替，且歌名含 l
     (err) => err.code === 'no-stream',
   );
 });
+
+function audioRangeResponse(url, options = {}) {
+  const bytes = options.bytes || Buffer.from('ID3\u0003\u0000\u0000\u0000\u0000\u0000', 'binary');
+  const text = bytes.toString('binary');
+  const headers = {
+    'content-type': options.contentType || 'audio/mpeg',
+    'content-range': options.range || 'bytes 0-63/10792943',
+  };
+  const map = Object.fromEntries(
+    Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]),
+  );
+  return {
+    ok: true,
+    status: options.status ?? 206,
+    url,
+    headers: { get(name) { return map[String(name).toLowerCase()] ?? null; } },
+    bytes: async () => new Uint8Array(bytes),
+    text: async () => text,
+    json: async () => JSON.parse(text),
+  };
+}
+
+test('QQ 音乐补源：manifest 与能力声明为 QQ 单平台最高 320K，不伪称无损', () => {
+  const plugin = loadPlugin('qqbackup');
+  assert.equal(plugin.manifest.id, 'kesong-qqbackup');
+  assert.equal(plugin.manifest.version, '1.0.0');
+  assert.deepEqual(plugin.capability.qualities, ['standard', 'high']);
+  assert.deepEqual(plugin.capability.foreignSources, ['qq']);
+  assert.equal(plugin.capability.foreignSongs, true);
+  assert.equal(plugin.capability.selfCrossSearch, undefined);
+  assert.ok(plugin.manifest.hosts.includes('cyapi.top'));
+  assert.ok(plugin.manifest.hosts.includes('api.xunhuisi.store'));
+  assert.ok(plugin.manifest.hosts.includes('*.stream.qqmusic.qq.com'));
+});
+
+test('QQ 音乐补源：cyapi 首枚 key 失败自动换第二枚并返回 320K MP3', async () => {
+  const plugin = loadPlugin('qqbackup');
+  plugin.setHandler(async (req) => {
+    if (req.url === 'https://cyapi.top/API/qq_music.php') {
+      assert.equal(req.options.query.mid, SONG.id);
+      assert.equal(req.options.query.type, 'json');
+      assert.equal(req.options.query.quality, 'lossless');
+      if (req.options.query.apikey.startsWith('1ffdf')) {
+        return makeResponse('busy', { status: 503 });
+      }
+      assert.ok(req.options.query.apikey.startsWith('2baf'));
+      return makeResponse({ url: 'http://isure6.stream.qqmusic.qq.com/M800-sunny.mp3', duration: 269 });
+    }
+    if (req.url === 'https://isure6.stream.qqmusic.qq.com/M800-sunny.mp3') {
+      assert.equal(req.options.method, 'GET');
+      assert.equal(req.options.headers.Range, 'bytes=0-63');
+      assert.equal(req.options.headers.Referer, 'https://y.qq.com/');
+      return audioRangeResponse(req.url);
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+
+  const result = await plugin.capability.getAudioSource(SONG, 'lossless');
+  assert.equal(result.url, 'https://isure6.stream.qqmusic.qq.com/M800-sunny.mp3');
+  assert.equal(result.format, 'mp3');
+  assert.equal(result.bitrate, 321000);
+  assert.equal(result.partial, false);
+  assert.equal(result.headers.Referer, 'https://y.qq.com/');
+  const cyRequests = plugin.requests.filter((r) => r.url === 'https://cyapi.top/API/qq_music.php');
+  assert.equal(cyRequests.length, 2);
+  assert.ok(!plugin.requests.some((r) => r.url === 'https://api.xunhuisi.store/API/QQMusic/Song.php'));
+});
+
+test('QQ 音乐补源：cyapi 两枚 key 都失败时回退巡回寺 M4A AAC，并如实识别格式与码率', async () => {
+  const plugin = loadPlugin('qqbackup');
+  plugin.setHandler(async (req) => {
+    if (req.url === 'https://cyapi.top/API/qq_music.php') {
+      return makeResponse({ error: 'key invalid' });
+    }
+    if (req.url === 'https://api.xunhuisi.store/API/QQMusic/Song.php') {
+      assert.equal(req.options.query.mid, SONG.id);
+      assert.equal(req.options.query.type, 'json');
+      return makeResponse({
+        code: 200,
+        music_url: 'http://isure6.stream.qqmusic.qq.com/M500-xun.m4a',
+        title: '晴天',
+      });
+    }
+    if (req.url === 'https://isure6.stream.qqmusic.qq.com/M500-xun.m4a') {
+      return audioRangeResponse(req.url, {
+        contentType: 'audio/mp4',
+        range: 'bytes 0-63/6519764',
+        bytes: Buffer.concat([Buffer.from([0, 0, 0, 32]), Buffer.from('ftypmp42', 'ascii')]),
+      });
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+
+  const result = await plugin.capability.getAudioSource(SONG, 'high');
+  assert.equal(result.url, 'https://isure6.stream.qqmusic.qq.com/M500-xun.m4a');
+  assert.equal(result.format, 'm4a');
+  assert.equal(result.bitrate, 194000);
+  assert.equal(result.partial, false);
+  const cyRequests = plugin.requests.filter((r) => r.url === 'https://cyapi.top/API/qq_music.php');
+  assert.equal(cyRequests.length, 2);
+  assert.ok(plugin.requests.some((r) => r.url === 'https://api.xunhuisi.store/API/QQMusic/Song.php'));
+});
+
+test('QQ 音乐补源：cyapi 给试听片段时继续找巡回寺完整流；两路都失败汇总原因', async () => {
+  const plugin = loadPlugin('qqbackup');
+  plugin.setHandler(async (req) => {
+    if (req.url === 'https://cyapi.top/API/qq_music.php') {
+      return makeResponse({ url: 'https://isure6.stream.qqmusic.qq.com/preview.mp3' });
+    }
+    if (req.url === 'https://isure6.stream.qqmusic.qq.com/preview.mp3') {
+      return audioRangeResponse(req.url, { range: 'bytes 0-63/300000' });
+    }
+    if (req.url === 'https://api.xunhuisi.store/API/QQMusic/Song.php') {
+      return makeResponse({ music_url: 'https://isure6.stream.qqmusic.qq.com/full.mp3' });
+    }
+    if (req.url === 'https://isure6.stream.qqmusic.qq.com/full.mp3') {
+      // 时长按 269s 计算：10,792,943 字节 ≈ 321000
+      return audioRangeResponse(req.url, { range: 'bytes 0-63/10792943' });
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+  const result = await plugin.capability.getAudioSource(SONG, 'high');
+  assert.equal(result.url, 'https://isure6.stream.qqmusic.qq.com/full.mp3');
+  assert.equal(result.partial, false);
+
+  const failing = loadPlugin('qqbackup');
+  failing.setHandler(async (req) => {
+    if (req.url === 'https://cyapi.top/API/qq_music.php') {
+      return makeResponse('bad gateway', { status: 502 });
+    }
+    if (req.url === 'https://api.xunhuisi.store/API/QQMusic/Song.php') {
+      return makeResponse({ code: 500, msg: '无版权' });
+    }
+    throw new Error('意外的请求：' + req.url);
+  });
+  await assert.rejects(
+    () => failing.capability.getAudioSource(SONG, 'high'),
+    (err) => err.code === 'no-stream' && /cyapi：HTTP 502/.test(err.message) && /巡回寺：无版权/.test(err.message),
+  );
+
+  await assert.rejects(
+    () => failing.capability.getAudioSource({ ...SONG, id: '' }, 'high'),
+    (err) => err.code === 'invalid',
+  );
+});

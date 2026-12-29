@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -17,15 +18,104 @@ const WEAPI_IV = '0102030405060708';
 const WEAPI_PRESET_KEY = '0CoJUm6Qyw8W8jud';
 
 function response(status, payload) {
-  const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  const raw =
+    Buffer.isBuffer(payload) || payload instanceof Uint8Array
+      ? Buffer.from(payload)
+      : Buffer.from(typeof payload === 'string' ? payload : JSON.stringify(payload), 'utf8');
+  const text = raw.toString('utf8');
   return {
     ok: status >= 200 && status < 300,
     status,
     headers: { get: () => null },
     text: async () => text,
     json: async () => JSON.parse(text),
-    bytes: async () => new Uint8Array(Buffer.from(text, 'utf8')),
+    bytes: async () => new Uint8Array(raw),
   };
+}
+
+const X25519_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
+const XEAPI_STATIC_KEY_BUF = Buffer.from(
+  'ab1d5a430f6bb04a3f01e81ddd72bd916d5ce591248ac128714806d7f8fb1b84',
+  'hex',
+);
+const XEAPI_SIGN_KEY =
+  'mUHCwVNWJbunMqAHf5MImuirT6plvs6VSFW62MGHstFQxhBGdEoIhLItH3djc4+FB/OKty3+lL2rGeoFBpVe5g==';
+
+function toBuf(value) {
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  if (value && typeof value === 'object') {
+    if (typeof value.hex === 'string') return Buffer.from(value.hex, 'hex');
+    if (typeof value.base64 === 'string') return Buffer.from(value.base64, 'base64');
+  }
+  return Buffer.from(String(value), 'utf8');
+}
+
+function formatBytes(buf, output, fallback = 'hex') {
+  const fmt = String(output || fallback).toLowerCase();
+  if (fmt === 'bytes') return new Uint8Array(buf);
+  if (fmt === 'base64') return buf.toString('base64');
+  if (fmt === 'utf8' || fmt === 'text') return buf.toString('utf8');
+  return buf.toString('hex');
+}
+
+function aesEcbEncryptBuf(data, keyBuf) {
+  const cipher = crypto.createCipheriv(`aes-${keyBuf.length * 8}-ecb`, keyBuf, null);
+  return Buffer.concat([cipher.update(toBuf(data)), cipher.final()]);
+}
+
+function aesEcbDecryptBuf(data, keyBuf) {
+  const decipher = crypto.createDecipheriv(`aes-${keyBuf.length * 8}-ecb`, keyBuf, null);
+  return Buffer.concat([decipher.update(toBuf(data)), decipher.final()]);
+}
+
+function decryptXeapiBody(rawBody, headerToken, serverPrivateKey, keyState) {
+  const form = new URLSearchParams(rawBody);
+  const C = form.get('C');
+  const S = Buffer.from(form.get('S'), 'base64');
+  const R = Buffer.from(form.get('R'), 'base64');
+  assert.ok(C && S.length > 44 && R.length, 'xeapi 请求体必须包含 C/S/R');
+  const ephPub = S.subarray(0, 32);
+  const iv = S.subarray(32, 44);
+  const box = S.subarray(44);
+  const peerKey = crypto.createPublicKey({
+    key: Buffer.concat([X25519_PREFIX, ephPub]),
+    format: 'der',
+    type: 'spki',
+  });
+  const shared = crypto.diffieHellman({ privateKey: serverPrivateKey, publicKey: peerKey });
+  const prk = crypto.createHmac('sha256', Buffer.alloc(32)).update(shared).digest();
+  const aesKey = crypto
+    .createHmac('sha256', prk)
+    .update(Buffer.concat([ephPub, Buffer.from([1])]))
+    .digest()
+    .subarray(0, 16);
+  const decipher = crypto.createDecipheriv('aes-128-gcm', aesKey, iv);
+  decipher.setAuthTag(box.subarray(box.length - 16));
+  const secretText = Buffer.concat([
+    decipher.update(box.subarray(0, box.length - 16)),
+    decipher.final(),
+  ]).toString('utf8');
+  const parts = secretText.split('|');
+  assert.equal(parts.length, 3, 'S 明文必须是 keyBase64|os|sk');
+  assert.equal(parts[1], 'android');
+  assert.equal(parts[2], keyState.sk, 'S 中 sk 必须与下发的 sk 一致');
+  const dynamicKey = Buffer.from(parts[0], 'base64');
+  assert.equal(dynamicKey.length, 16);
+  const rPlain = aesEcbDecryptBuf(R, XEAPI_STATIC_KEY_BUF).toString('utf8');
+  assert.equal(rPlain, `${keyState.version}|`);
+  const mid = aesEcbDecryptBuf(Buffer.from(C, 'base64url'), dynamicKey);
+  const rnd = mid.subarray(0, 16);
+  const rest = mid.subarray(16);
+  const rot = rest.length ? (rnd[0] & 0x0f) % rest.length : 0;
+  const xored = Buffer.alloc(rest.length);
+  for (let i = 0; i < rest.length; i++) xored[(i + rot) % rest.length] = rest[i];
+  const inner = Buffer.alloc(rest.length);
+  for (let i = 0; i < rest.length; i++) inner[i] = xored[i] ^ rnd[i & 0x0f];
+  const fields = JSON.parse(aesEcbDecryptBuf(inner, XEAPI_STATIC_KEY_BUF).toString('utf8'));
+  assert.equal(fields.queryString, 'e_r=true');
+  const body = Object.fromEntries(new URLSearchParams(fields.content));
+  return { body, headers: { token: headerToken } };
 }
 
 function aesEcbHex(data, key) {
@@ -149,6 +239,20 @@ function makeHarness(options = {}) {
     options.routes || {},
   );
 
+  const xeapiKeys = crypto.generateKeyPairSync('x25519');
+  const xeapiRawPublic = Buffer.from(
+    xeapiKeys.publicKey.export({ format: 'der', type: 'spki' }),
+  ).subarray(-32);
+  const xeapiKeyState = {
+    publicKey: xeapiRawPublic.toString('base64'),
+    version: 1000000000000,
+    sk: crypto.randomBytes(16).toString('base64'),
+    nextUpdateTime: Date.now() + 3600000,
+  };
+  let checkTokenSeq = 0;
+  let lastCheckToken = '';
+  const xeapiCalls = [];
+
   function findCookies(name) {
     return jar.filter((c) => c.name === name);
   }
@@ -167,21 +271,99 @@ function makeHarness(options = {}) {
     codec: {
       hex: {
         encode: async (bytes) => Buffer.from(bytes).toString('hex'),
+        decode: async (text) => new Uint8Array(Buffer.from(String(text), 'hex')),
+      },
+      base64: {
+        encode: async (bytes, opts = {}) =>
+          opts.url
+            ? Buffer.from(bytes).toString('base64url')
+            : Buffer.from(bytes).toString('base64'),
+        decode: async (text) => new Uint8Array(Buffer.from(String(text), 'base64')),
+      },
+      utf8: {
+        encode: async (text) => new Uint8Array(Buffer.from(String(text), 'utf8')),
+        decode: async (bytes) => Buffer.from(bytes).toString('utf8'),
+      },
+      gzip: {
+        decompress: async (bytes) => new Uint8Array(zlib.gunzipSync(Buffer.from(bytes))),
       },
     },
     crypto: {
       md5: async (data) =>
-        crypto.createHash('md5').update(Buffer.from(String(data), 'utf8')).digest('hex'),
+        crypto.createHash('md5').update(toBuf(typeof data === 'string' ? data : data)).digest('hex'),
+      hmac: async (algo, key, data, output = 'hex') => {
+        const digest = crypto.createHmac(algo, toBuf(key)).update(toBuf(data)).digest();
+        return formatBytes(digest, output);
+      },
+      x25519: {
+        publicKey: async (privateKey) => {
+          const priv = toBuf(privateKey);
+          const privKey = crypto.createPrivateKey({
+            key: Buffer.concat([Buffer.from('302e020100300506032b656e04220420', 'hex'), priv]),
+            format: 'der',
+            type: 'pkcs8',
+          });
+          const pub = crypto.createPublicKey(privKey).export({ format: 'der', type: 'spki' });
+          return new Uint8Array(pub.subarray(-32));
+        },
+        sharedSecret: async (privateKey, peerPublicKey) => {
+          const privKey = crypto.createPrivateKey({
+            key: Buffer.concat([
+              Buffer.from('302e020100300506032b656e04220420', 'hex'),
+              toBuf(privateKey),
+            ]),
+            format: 'der',
+            type: 'pkcs8',
+          });
+          const peer = crypto.createPublicKey({
+            key: Buffer.concat([X25519_PREFIX, toBuf(peerPublicKey)]),
+            format: 'der',
+            type: 'spki',
+          });
+          return new Uint8Array(crypto.diffieHellman({ privateKey: privKey, publicKey: peer }));
+        },
+      },
       aes: {
         encrypt: async (data, key, opts = {}) => {
-          if (opts.mode === 'cbc') {
+          const keyBuf = toBuf(key);
+          const dataBuf = toBuf(data);
+          const mode = opts.mode || 'cbc';
+          if (mode === 'cbc') {
             assert.equal(opts.iv, WEAPI_IV);
-            const out = aesCbcEncryptBase64(String(data), String(key));
+            const out = aesCbcEncryptBase64(dataBuf.toString('utf8'), keyBuf.toString('utf8'));
             return opts.output === 'hex' ? Buffer.from(out, 'base64').toString('hex') : out;
           }
-          assert.equal(opts.mode, 'ecb');
-          const hex = aesEcbHex(String(data), String(key));
-          return opts.output === 'hex' ? hex : Buffer.from(hex, 'hex').toString('base64');
+          if (mode === 'ecb') {
+            return formatBytes(aesEcbEncryptBuf(dataBuf, keyBuf), opts.output, 'base64');
+          }
+          assert.equal(mode, 'gcm');
+          const iv = toBuf(opts.iv);
+          const cipher = crypto.createCipheriv(`aes-${keyBuf.length * 8}-gcm`, keyBuf, iv);
+          const out = Buffer.concat([cipher.update(dataBuf), cipher.final(), cipher.getAuthTag()]);
+          return formatBytes(out, opts.output, 'base64');
+        },
+        decrypt: async (data, key, opts = {}) => {
+          const keyBuf = toBuf(key);
+          const dataBuf = toBuf(data);
+          const mode = opts.mode || 'cbc';
+          let out;
+          if (mode === 'cbc') {
+            out = Buffer.from(
+              aesCbcDecryptUtf8(dataBuf.toString('utf8'), keyBuf.toString('utf8')),
+              'utf8',
+            );
+          } else if (mode === 'ecb') {
+            out = aesEcbDecryptBuf(dataBuf, keyBuf);
+          } else {
+            const iv = toBuf(opts.iv);
+            const dec = crypto.createDecipheriv(`aes-${keyBuf.length * 8}-gcm`, keyBuf, iv);
+            dec.setAuthTag(dataBuf.subarray(dataBuf.length - 16));
+            out = Buffer.concat([
+              dec.update(dataBuf.subarray(0, dataBuf.length - 16)),
+              dec.final(),
+            ]);
+          }
+          return formatBytes(out, opts.output, 'utf8');
         },
       },
       rsa: {
@@ -233,10 +415,73 @@ function makeHarness(options = {}) {
       fetch: async (url, opts = {}) => {
         if (replies.networkError) throw replies.networkError;
         requests.push({ url, opts });
-        assert.equal(opts.method, 'POST');
-        assert.equal(opts.headers['Content-Type'], 'application/x-www-form-urlencoded');
-        let parsed;
         const parsedUrl = new URL(url);
+        let parsed;
+        if (opts.method === 'GET') {
+          if (parsedUrl.origin === 'https://ac.dun.163yun.com') {
+            if (replies.checkTokenError) throw replies.checkTokenError;
+            checkTokenSeq += 1;
+            lastCheckToken = 'check-token-' + checkTokenSeq;
+            return response(200, `null([200,${Date.now()},"${lastCheckToken}"])`);
+          }
+          throw new Error('unexpected GET url: ' + url);
+        }
+        assert.equal(opts.method, 'POST');
+        if (
+          parsedUrl.origin === 'https://interface.music.163.com' &&
+          parsedUrl.pathname === '/api/bsr/sk/get'
+        ) {
+          const form = new URLSearchParams(opts.body || '');
+          const nonce = form.get('nonce') || '';
+          const ts = form.get('timestamp') || '';
+          const expected = crypto
+            .createHmac('sha256', XEAPI_SIGN_KEY)
+            .update(ts + nonce)
+            .digest('base64');
+          assert.equal(form.get('signature'), expected, 'sk/get 请求签名必须正确');
+          assert.ok(String(opts.headers.Cookie || '').includes('deviceId='));
+          const respTs = Date.now();
+          const encryptedData = aesEcbEncryptBuf(
+            Buffer.from(JSON.stringify(xeapiKeyState), 'utf8'),
+            XEAPI_STATIC_KEY_BUF,
+          ).toString('base64');
+          const signature = crypto
+            .createHmac('sha256', XEAPI_SIGN_KEY)
+            .update(String(respTs) + nonce)
+            .digest('base64');
+          return response(200, {
+            code: 200,
+            data: { encryptedData, signature, timestamp: respTs, code: 200, message: 'success' },
+            message: '',
+          });
+        }
+        if (parsedUrl.origin === 'https://interface3.music.163.com') {
+          assert.ok(parsedUrl.pathname.startsWith('/xeapi/'));
+          const apiPath = '/api/' + parsedUrl.pathname.slice('/xeapi/'.length);
+          const decrypted = decryptXeapiBody(
+            String(opts.body || ''),
+            opts.headers['X-antiCheatToken'] || opts.headers['x-anticheattoken'] || '',
+            xeapiKeys.privateKey,
+            xeapiKeyState,
+          );
+          parsed = {
+            apiPath,
+            body: decrypted.body,
+            crypto: 'xeapi',
+            headers: opts.headers,
+            cookie: opts.headers.Cookie || '',
+          };
+          calls.push(parsed);
+          xeapiCalls.push(parsed);
+          const handler = routes[apiPath];
+          if (!handler) throw new Error('unexpected xeapi path: ' + apiPath);
+          const out = typeof handler === 'function' ? await handler(parsed.body, parsed) : handler;
+          if (out && out.ok !== undefined && out.status !== undefined) return out;
+          const plain = Buffer.from(JSON.stringify(out), 'utf8');
+          const payload = replies.gzipXeapi ? zlib.gzipSync(plain) : plain;
+          return response(200, aesEcbEncryptBuf(payload, Buffer.from(EAPI_KEY, 'utf8')));
+        }
+        assert.equal(opts.headers['Content-Type'], 'application/x-www-form-urlencoded');
         if (typeof opts.body === 'string' && opts.body.includes('encSecKey=')) {
           assert.equal(parsedUrl.origin, 'https://music.163.com');
           assert.ok(parsedUrl.pathname.startsWith('/weapi/'));
@@ -299,6 +544,8 @@ function makeHarness(options = {}) {
     requests,
     rsaInputs,
     calls,
+    xeapiCalls,
+    getLastCheckToken: () => lastCheckToken,
     webSessions,
     logs,
     accountCalls,
@@ -329,10 +576,11 @@ function authError(code) {
 
 // ---------- 清单与能力注册 ----------
 
-test('清单声明：完整能力契约、host >=1.0.11 <2.0.0、权限与 session 槽', () => {
+test('清单声明：完整能力契约、host >=1.0.12 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.6.0');
-  assert.equal(manifest.host, '>=1.0.11 <2.0.0');
+  assert.equal(manifest.version, '0.8.2');
+  assert.equal(manifest.host, '>=1.0.12 <2.0.0');
+  assert.ok(manifest.hosts.includes('ac.dun.163yun.com'), '评论安全校验需要放行网易易盾域名');
   assert.equal(manifest.permissions.includes('ui.web'), true, '手机号风控兜底需要打开官方登录网页');
   assert.ok(manifest.permissions.includes('net'));
   assert.ok(manifest.permissions.includes('storage'));
@@ -340,7 +588,7 @@ test('清单声明：完整能力契约、host >=1.0.11 <2.0.0、权限与 sessi
   assert.deepEqual(manifest.secrets, ['session']);
   assert.match(manifest.description, /网易云音乐 App \/ 微信/);
   assert.match(manifest.description, /官方手机号登录/);
-  assert.match(manifest.description, /歌曲评论（只读）/);
+  assert.match(manifest.description, /歌曲评论（读取、发表、回复、删除与点赞）/);
   assert.equal(manifest.sources[0].id, 'netease');
   assert.deepEqual(manifest.sources[0].requires, [
     'search@1',
@@ -1957,5 +2205,315 @@ test('公开歌单取曲：未登录也能按 id 取并分页，library@1 仍需
   await assert.rejects(
     () => missing.search.getPlaylistTracks({ id: '404' }, 1, 20),
     /没有返回这个歌单/,
+  );
+});
+
+// ---------- 歌曲评论写入（xeapi + checkToken，0.7.0；点赞 weapi，0.8.0） ----------
+
+function commentWriteHarness(extraRoutes = {}, extraOptions = {}) {
+  const created = {
+    commentId: 9001,
+    content: '这条评论好听',
+    time: 1798524000,
+    user: {
+      userId: 123456,
+      nickname: '云村测试',
+      avatarUrl: 'http://p1.music.126.net/avatar.jpg',
+    },
+    likedCount: 0,
+  };
+  const h = makeHarness({
+    ...extraOptions,
+    routes: {
+      '/api/resource/comments/add': () => ({ code: 200, comment: created }),
+      '/api/v1/resource/comments/reply': () => ({ code: 200, comment: created }),
+      '/api/resource/comments/delete': () => ({ code: 200 }),
+      ...extraRoutes,
+    },
+  });
+  return { h, created };
+}
+
+test('发评论：checkToken 实时获取、xeapi 解密字段正确、返回评论 DTO 且复用公钥', async () => {
+  const { h, created } = commentWriteHarness();
+  await loginAs(h);
+  const song = { id: '347230', name: '测试歌曲' };
+  const out = await h.comments.postComment(song, '  这条评论好听  ');
+  assert.equal(h.xeapiCalls.length, 1);
+  const call = h.xeapiCalls[0];
+  assert.equal(call.apiPath, '/api/resource/comments/add');
+  assert.equal(call.crypto, 'xeapi');
+  assert.equal(call.body.threadId, 'R_SO_4_347230');
+  assert.equal(call.body.content, '这条评论好听');
+  assert.equal(call.body.resourceType, '0');
+  assert.equal(call.body.expressionPicId, '-1');
+  assert.equal(call.body.bubbleId, '-1');
+  assert.equal(call.headers['X-Client-Enc-State'], 'ENCRYPTED');
+  assert.equal(call.headers['x-aeapi'], 'true');
+  assert.equal(call.headers['x-os'], 'android');
+  assert.equal(call.headers['x-deviceid'], call.headers['x-sdeviceid']);
+  assert.ok(call.headers.Cookie.includes('MUSIC_U=mu-login'));
+  assert.equal(call.headers['x-music-u'], 'mu-login');
+  assert.equal(call.headers['X-antiCheatToken'], h.getLastCheckToken());
+  assert.match(call.headers['X-antiCheatToken'], /^check-token-\d+$/);
+  assert.equal(out.comment.id, '9001');
+  assert.equal(out.comment.content, '这条评论好听');
+  assert.equal(out.comment.createdAtMs, 1798524000000);
+  assert.equal(out.comment.user.nickname, '云村测试');
+  assert.equal(out.comment.user.avatarUrl, 'https://p1.music.126.net/avatar.jpg');
+  assert.equal(out.comment.canDelete, true);
+  assert.equal(out.comment.id, String(created.commentId));
+
+  const tokenCallsBefore = h.requests.filter((r) => r.opts.method === 'GET').length;
+  const skCallsBefore = h.requests.filter((r) => r.url.includes('/api/bsr/sk/get')).length;
+  assert.equal(tokenCallsBefore, 1);
+  assert.equal(skCallsBefore, 1);
+
+  const second = await h.comments.postComment(song, '第二条评论');
+  assert.equal(second.comment.id, '9001');
+  assert.equal(h.xeapiCalls.length, 2);
+  assert.equal(
+    h.requests.filter((r) => r.opts.method === 'GET').length,
+    tokenCallsBefore + 1,
+    '每次发评论都要拿新 token',
+  );
+  assert.notEqual(
+    h.xeapiCalls[1].headers['X-antiCheatToken'],
+    h.xeapiCalls[0].headers['X-antiCheatToken'],
+  );
+  assert.equal(
+    h.requests.filter((r) => r.url.includes('/api/bsr/sk/get')).length,
+    skCallsBefore,
+    '公钥未过期时复用，不重复注册',
+  );
+});
+
+test('发评论：xeapi 250 时校验会话并回退 weapi；xeapi Cookie 带齐防关联字段', async () => {
+  const { h, created } = commentWriteHarness({
+    '/api/resource/comments/add': (body, parsed) =>
+      parsed.crypto === 'xeapi'
+        ? { code: 250, message: '抱歉，评论发布失败，请稍后重试' }
+        : { code: 200, comment: created },
+  });
+  await loginAs(h);
+  const out = await h.comments.postComment({ id: '347230' }, '好听');
+  assert.equal(out.comment.id, '9001');
+  assert.equal(h.xeapiCalls.length, 1);
+  const xeapi = h.xeapiCalls[0];
+  assert.ok(xeapi.headers.Cookie.includes('__remember_me=true'));
+  assert.ok(xeapi.headers.Cookie.includes('_ntes_nuid='));
+  assert.ok(xeapi.headers.Cookie.includes('WNMCID='));
+  assert.ok(xeapi.headers.Cookie.includes('channel=netease'));
+  assert.ok(xeapi.headers.Cookie.includes('uid=123456'));
+  const weapi = h.calls.find((c) => c.crypto === 'weapi' && c.apiPath === '/api/resource/comments/add');
+  assert.ok(weapi, 'xeapi 250 后应回退 weapi 发评');
+  assert.equal(weapi.body.threadId, 'R_SO_4_347230');
+  assert.equal(weapi.body.content, '好听');
+});
+
+test('发评论：空内容、纯空格、超过 140 字在本地拒绝且不发请求', async () => {
+  const { h } = commentWriteHarness();
+  await loginAs(h);
+  const before = h.requests.length;
+  await assert.rejects(() => h.comments.postComment({ id: '1' }, '   '), authError('invalid-argument'));
+  await assert.rejects(() => h.comments.postComment({ id: '1' }, ''), authError('invalid-argument'));
+  await assert.rejects(
+    () => h.comments.postComment({ id: '1' }, '字'.repeat(141)),
+    authError('invalid-argument'),
+  );
+  await assert.rejects(() => h.comments.postComment({}, '内容'), /缺少歌曲 id/);
+  assert.equal(h.requests.length, before, '本地校验失败不应触发网络');
+  const ok = await h.comments.postComment({ id: '1' }, '字'.repeat(140));
+  assert.equal(ok.comment.id, '9001');
+});
+
+test('发评论：未登录本地拒绝；服务端 301 auth-required / -460 rate-limited / 业务错误透传', async () => {
+  const notLogged = commentWriteHarness();
+  await assert.rejects(
+    () => notLogged.h.comments.postComment({ id: '1' }, '未登录'),
+    authError('auth-required'),
+  );
+  assert.equal(notLogged.h.requests.length, 0);
+
+  const authExpired = commentWriteHarness({
+    '/api/resource/comments/add': () => ({ code: 301, message: '需要登录' }),
+  });
+  await loginAs(authExpired.h);
+  await assert.rejects(
+    () => authExpired.h.comments.postComment({ id: '1' }, '登录过期'),
+    authError('auth-required'),
+  );
+
+  const limited = commentWriteHarness({
+    '/api/resource/comments/add': () => ({ code: -460, message: '安全验证' }),
+  });
+  await loginAs(limited.h);
+  await assert.rejects(
+    () => limited.h.comments.postComment({ id: '1' }, '太频繁'),
+    authError('rate-limited'),
+  );
+
+  const rejected = commentWriteHarness({
+    '/api/resource/comments/add': () => ({ code: 400, message: '评论内容包含敏感信息' }),
+  });
+  await loginAs(rejected.h);
+  await assert.rejects(
+    () => rejected.h.comments.postComment({ id: '1' }, '敏感内容'),
+    /网易云评论发布失败（400）：评论内容包含敏感信息/,
+  );
+});
+
+test('回复评论：xeapi 字段与 checkToken；响应缺 comment 时按已知字段回退 DTO', async () => {
+  const { h } = commentWriteHarness({
+    '/api/v1/resource/comments/reply': () => ({
+      code: 200,
+      data: { commentId: 9555, nickname: '被回复的人' },
+    }),
+  });
+  await loginAs(h);
+  const out = await h.comments.postReply({ id: '347230' }, '9001', '  回复内容  ');
+  assert.equal(h.xeapiCalls.length, 1);
+  const call = h.xeapiCalls[0];
+  assert.equal(call.apiPath, '/api/v1/resource/comments/reply');
+  assert.equal(call.body.threadId, 'R_SO_4_347230');
+  assert.equal(call.body.commentId, '9001');
+  assert.equal(call.body.content, '回复内容');
+  assert.equal(call.body.resourceType, '0');
+  assert.equal(call.headers['X-antiCheatToken'], h.getLastCheckToken());
+  assert.equal(out.comment.id, '9555');
+  assert.equal(out.comment.content, '回复内容');
+  assert.equal(out.comment.user.nickname, '云村测试');
+  assert.equal(out.comment.canDelete, true);
+  assert.equal(out.comment.replyTo.commentId, '9001');
+  assert.equal(out.comment.replyTo.nickname, '被回复的人');
+  await assert.rejects(
+    () => h.comments.postReply({ id: '347230' }, '', '回复'),
+    /缺少评论 id/,
+  );
+  await assert.rejects(
+    () => h.comments.postReply({ id: '347230' }, '9001', '  '),
+    authError('invalid-argument'),
+  );
+});
+
+test('删除评论：不取 checkToken，xeapi 字段正确，兼容 gzip 响应；未登录拒绝', async () => {
+  const { h } = commentWriteHarness({}, { gzipXeapi: true });
+  await loginAs(h);
+  const out = await h.comments.deleteComment({ id: '347230' }, '9001');
+  assert.deepEqual(out, { deleted: true });
+  assert.equal(h.xeapiCalls.length, 1);
+  const call = h.xeapiCalls[0];
+  assert.equal(call.apiPath, '/api/resource/comments/delete');
+  assert.equal(call.body.threadId, 'R_SO_4_347230');
+  assert.equal(call.body.commentId, '9001');
+  assert.equal(call.headers['X-antiCheatToken'], undefined);
+  assert.equal(h.requests.filter((r) => r.opts.method === 'GET').length, 0);
+  await assert.rejects(() => h.comments.deleteComment({ id: '347230' }, ''), /缺少评论 id/);
+  await assert.rejects(() => h.comments.deleteComment({}, '9001'), /缺少歌曲 id/);
+
+  const notLogged = commentWriteHarness();
+  await assert.rejects(
+    () => notLogged.h.comments.deleteComment({ id: '1' }, '2'),
+    authError('auth-required'),
+  );
+  assert.equal(notLogged.h.xeapiCalls.length, 0);
+});
+
+test('评论列表 canDelete 按当前登录用户标记；checkToken 获取失败返回 network', async () => {
+  const h = makeHarness({
+    routes: {
+      '/api/v1/resource/comments/R_SO_4_347230': () => ({
+        code: 200,
+        total: 2,
+        more: false,
+        comments: [
+          { commentId: 1, content: '我的评论', time: 1798524000, user: { userId: 123456, nickname: '我' } },
+          { commentId: 2, content: '别人的评论', time: 1798524000, user: { userId: 999, nickname: '别人' } },
+        ],
+      }),
+      '/api/resource/comments/add': () => ({ code: 200, comment: { commentId: 3, content: 'x' } }),
+    },
+  });
+  await loginAs(h);
+  const page = await h.comments.getComments({ id: '347230' }, 'latest', '', 20);
+  assert.equal(page.items[0].canDelete, true);
+  assert.equal(page.items[1].canDelete, false);
+
+  const tokenFail = commentWriteHarness({}, { checkTokenError: new Error('offline') });
+  await loginAs(tokenFail.h);
+  await assert.rejects(
+    () => tokenFail.h.comments.postComment({ id: '1' }, '发不出去'),
+    authError('network'),
+  );
+  assert.equal(tokenFail.h.xeapiCalls.length, 0);
+});
+
+
+test('评论点赞/取消点赞：weapi 路径与 threadId/commentId，显式登录 Cookie，响应字段解析', async () => {
+  const { h } = commentWriteHarness({
+    '/api/v1/comment/like': () => ({ code: 200, data: { liked: true, likedCount: 13 } }),
+    '/api/v1/comment/unlike': () => ({ code: 200, data: { liked: false, likedCount: 12 } }),
+  });
+  await loginAs(h);
+
+  const liked = await h.comments.likeComment({ id: '347230' }, '5001', true);
+  assert.deepEqual(liked, { liked: true, likedCount: 13 });
+  const likeCall = h.calls.at(-1);
+  assert.equal(likeCall.apiPath, '/api/v1/comment/like');
+  assert.equal(likeCall.crypto, 'weapi');
+  assert.equal(likeCall.body.threadId, 'R_SO_4_347230');
+  assert.equal(likeCall.body.commentId, '5001');
+  assert.equal(typeof likeCall.body.csrf_token, 'string');
+  const likeReq = h.requests.at(-1);
+  assert.equal(likeReq.opts.cookies, false);
+  assert.match(likeReq.opts.headers.Cookie, /(^|; )os=pc(;|$)/);
+  assert.match(likeReq.opts.headers.Cookie, /MUSIC_U=mu-login/);
+
+  const unliked = await h.comments.likeComment({ id: '347230' }, '5001', false);
+  assert.deepEqual(unliked, { liked: false, likedCount: 12 });
+  const unlikeCall = h.calls.at(-1);
+  assert.equal(unlikeCall.apiPath, '/api/v1/comment/unlike');
+  assert.equal(unlikeCall.body.threadId, 'R_SO_4_347230');
+  assert.equal(unlikeCall.body.commentId, '5001');
+});
+
+test('评论点赞：缺参数/未登录本地拒绝，服务端 301/-460/业务错误映射', async () => {
+  const { h } = commentWriteHarness();
+  await loginAs(h);
+  await assert.rejects(() => h.comments.likeComment({}, '5001', true), /缺少歌曲 id/);
+  await assert.rejects(() => h.comments.likeComment({ id: '347230' }, '', true), /缺少评论 id/);
+
+  const notLogged = commentWriteHarness();
+  await assert.rejects(
+    () => notLogged.h.comments.likeComment({ id: '347230' }, '5001', true),
+    authError('auth-required'),
+  );
+  assert.equal(notLogged.h.requests.length, 0);
+
+  const expired = commentWriteHarness({
+    '/api/v1/comment/like': () => ({ code: 301, message: '需要登录' }),
+  });
+  await loginAs(expired.h);
+  await assert.rejects(
+    () => expired.h.comments.likeComment({ id: '347230' }, '5001', true),
+    authError('auth-required'),
+  );
+
+  const limited = commentWriteHarness({
+    '/api/v1/comment/like': () => ({ code: -460, message: '安全验证' }),
+  });
+  await loginAs(limited.h);
+  await assert.rejects(
+    () => limited.h.comments.likeComment({ id: '347230' }, '5001', true),
+    authError('rate-limited'),
+  );
+
+  const failed = commentWriteHarness({
+    '/api/v1/comment/like': () => ({ code: 400, message: '评论不存在' }),
+  });
+  await loginAs(failed.h);
+  await assert.rejects(
+    () => failed.h.comments.likeComment({ id: '347230' }, '5001', true),
+    /网易云评论点赞失败（400）：评论不存在/,
   );
 });

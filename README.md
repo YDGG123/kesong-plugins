@@ -29,12 +29,13 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 | 插件 id | 来源 id | 能力 |
 |---|---|---|
 | `kesong-qq` | `qq` | 搜索（歌曲与歌单）、vkey 取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
-| `kesong-vkeys` | `vkeys` | QQ 音乐的社区备用音源（`foreignSongs: true`） |
+| `kesong-qqbackup` | `qqbackup` | QQ 音乐的社区备用音源（cyapi 320K MP3 优先、巡回寺 API M4A AAC 兜底，`foreignSongs: true`） |
+| `kesong-vkeys` | `vkeys` | 已下线；旧 QQ 音乐社区备用音源，由 `kesong-qqbackup` 替代 |
 | `kesong-jbsou` | `jbsou` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-buguyy` | `buguyy` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-mitu` | `mitu` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-kugou` | `kugou` | 搜索（歌曲与歌单）、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
-| `kesong-netease` | `netease` | 扫码（网易云音乐 App / 微信）与官方网页手机号登录、搜索（歌曲与歌单）、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1` |
+| `kesong-netease` | `netease` | 扫码（网易云音乐 App / 微信）与官方网页手机号登录、搜索（歌曲与歌单）、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1`、`comments@1`（评论读取、写入、删除与主楼/楼中楼点赞） |
 
 插件包发布在本仓库 `plugins-v*` 各版本 Release，`index.json` 中的下载地址与 SHA-256 对应其中的 `.mplugin` 文件。
 
@@ -52,6 +53,6 @@ QQ 音乐插件中四种登录方式、每日推荐 / 猜你喜欢（听歌模�
 
 ## 发布原则
 
-- 保留来源 id（`kugou` / `qq` / `kuwo` / `vkeys` / `haitang` / `jbsou` / `buguyy` / `mitu`）只能由官方签名插件使用。
+- 保留来源 id（`kugou` / `qq` / `kuwo` / `qqbackup` / `vkeys` / `haitang` / `jbsou` / `buguyy` / `mitu`）只能由官方签名插件使用。
 - 每次发布构建产物后更新 `index.json` 中对应条目的 `version`、`url`、`sha256`、`updateURL`。
 - 不提交私钥、`build/` 产物目录或签名用的临时文件。
