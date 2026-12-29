@@ -312,6 +312,7 @@ function makeHarness(options = {}) {
     library: caps['library@1'],
     recs: caps['recommendations@1'],
     mutations: caps['mutations@1'],
+    comments: caps['comments@1'],
   };
 }
 
@@ -328,10 +329,10 @@ function authError(code) {
 
 // ---------- 清单与能力注册 ----------
 
-test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 session 槽', () => {
+test('清单声明：完整能力契约、host >=1.0.11 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.5.8');
-  assert.equal(manifest.host, '>=1.0.8 <2.0.0');
+  assert.equal(manifest.version, '0.6.0');
+  assert.equal(manifest.host, '>=1.0.11 <2.0.0');
   assert.equal(manifest.permissions.includes('ui.web'), true, '手机号风控兜底需要打开官方登录网页');
   assert.ok(manifest.permissions.includes('net'));
   assert.ok(manifest.permissions.includes('storage'));
@@ -339,6 +340,7 @@ test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 sessio
   assert.deepEqual(manifest.secrets, ['session']);
   assert.match(manifest.description, /网易云音乐 App \/ 微信/);
   assert.match(manifest.description, /官方手机号登录/);
+  assert.match(manifest.description, /歌曲评论（只读）/);
   assert.equal(manifest.sources[0].id, 'netease');
   assert.deepEqual(manifest.sources[0].requires, [
     'search@1',
@@ -348,6 +350,7 @@ test('清单声明：完整能力契约、host >=1.0.8 <2.0.0、权限与 sessio
     'library@1',
     'recommendations@1',
     'mutations@1',
+    'comments@1',
   ]);
 });
 
@@ -962,6 +965,233 @@ test('歌词：优先返回 YRC；没有 YRC 回退 LRC；纯音乐/空白返回
   assert.ok(lrc.raw.includes('[00:05.00]歌词'));
   assert.equal(await h.lyrics.getLyrics({ id: '1002' }), null);
   assert.equal(await h.lyrics.getLyrics({}), null);
+});
+
+// ---------- 歌曲评论（只读） ----------
+
+function commentFixture(id, extra = {}) {
+  return Object.assign(
+    {
+      commentId: id,
+      content: '评论' + id,
+      time: 1767000000000,
+      likedCount: 12,
+      liked: false,
+      user: {
+        userId: 900 + id,
+        nickname: '云村' + id,
+        avatarUrl: 'http://p1.music.126.net/c' + id + '.jpg',
+      },
+    },
+    extra,
+  );
+}
+
+test('评论：最热取 hotComments + total 且不翻页，空热评回退最新；字段映射与头像转 https', async () => {
+  const h = makeHarness({
+    routes: {
+      '/api/v1/resource/comments/R_SO_4_347230': (body) => {
+        assert.equal(body.rid, 347230);
+        assert.equal(body.limit, 20);
+        assert.equal(body.offset, 0);
+        if (h.calls.length === 1) {
+          return {
+            code: 200,
+            total: 70750,
+            more: true,
+            hotComments: [
+              commentFixture(501, {
+                replyCount: 3,
+                beReplied: [
+                  {
+                    beRepliedCommentId: 88,
+                    content: '原楼层内容',
+                    user: { userId: 7, nickname: '被回复的人' },
+                  },
+                ],
+              }),
+              commentFixture(502, { content: '' }),
+            ],
+            comments: [commentFixture(601)],
+          };
+        }
+        return {
+          code: 200,
+          total: 70750,
+          more: true,
+          hotComments: [],
+          comments: [commentFixture(601)],
+        };
+      },
+    },
+  });
+  const song = { id: '347230', source: 'netease', data: { id: 347230 } };
+  const hot = await h.comments.getComments(song, 'hot', '', 20);
+  assert.equal(h.calls[0].apiPath, '/api/v1/resource/comments/R_SO_4_347230');
+  assert.equal(h.calls[0].crypto, 'eapi');
+  assert.equal(hot.items.length, 1);
+  assert.equal(hot.items[0].id, '501');
+  assert.equal(hot.items[0].content, '评论501');
+  assert.equal(hot.items[0].createdAtMs, 1767000000000);
+  assert.equal(hot.items[0].user.nickname, '云村501');
+  assert.equal(hot.items[0].user.id, '1401');
+  assert.equal(hot.items[0].user.avatarUrl, 'https://p1.music.126.net/c501.jpg');
+  assert.equal(hot.items[0].likedCount, 12);
+  assert.equal(hot.items[0].liked, false);
+  assert.equal(hot.items[0].replyCount, 3);
+  assert.deepEqual(hot.items[0].replyTo, {
+    commentId: '88',
+    nickname: '被回复的人',
+    content: '原楼层内容',
+  });
+  assert.equal(hot.hasMore, false);
+  assert.equal(hot.nextCursor, undefined);
+  assert.equal(hot.total, 70750);
+
+  const fallback = await h.comments.getComments(song, 'hot', '', 20);
+  assert.deepEqual(fallback.items.map((x) => x.id), ['601']);
+  assert.equal(fallback.hasMore, false);
+});
+
+test('评论：最新分页按 offset 游标翻页，more=false / 空页终止；缺 song id 报错', async () => {
+  const h = makeHarness({
+    routes: {
+      '/api/v1/resource/comments/R_SO_4_347230': (body) => {
+        if (body.offset === 0) {
+          return {
+            code: 200,
+            total: 45,
+            more: true,
+            hotComments: [],
+            comments: [commentFixture(701), commentFixture(702)],
+          };
+        }
+        if (body.offset === 2) {
+          return {
+            code: 200,
+            total: 45,
+            more: false,
+            hotComments: [],
+            comments: [commentFixture(703)],
+          };
+        }
+        return { code: 200, more: true, hotComments: [], comments: [] };
+      },
+    },
+  });
+  const song = { id: '347230', source: 'netease', data: { id: 347230 } };
+  const page1 = await h.comments.getComments(song, 'latest', '', 2);
+  assert.equal(h.calls[0].body.limit, 2);
+  assert.equal(h.calls[0].body.offset, 0);
+  assert.deepEqual(page1.items.map((x) => x.id), ['701', '702']);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.nextCursor, 'o:2');
+  assert.equal(page1.total, 45);
+
+  const page2 = await h.comments.getComments(song, 'latest', page1.nextCursor, 2);
+  assert.equal(h.calls[1].body.offset, 2);
+  assert.deepEqual(page2.items.map((x) => x.id), ['703']);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.nextCursor, undefined);
+
+  const empty = await h.comments.getComments(song, 'latest', 'o:4', 2);
+  assert.equal(empty.items.length, 0);
+  assert.equal(empty.hasMore, false);
+  assert.equal(empty.nextCursor, undefined);
+
+  await assert.rejects(() => h.comments.getComments({}, 'latest', '', 20), /缺少歌曲 id/);
+});
+
+test('评论：301 映射 auth-required，限流/网络错误映射语义码，不污染全局登录态', async () => {
+  let mode = 'auth';
+  const h = makeHarness({
+    routes: {
+      '/api/v1/resource/comments/R_SO_4_347230': () => {
+        if (mode === 'auth') return { code: 301, message: '需要登录' };
+        if (mode === 'rate') return { code: -460, message: '太频繁' };
+        return { code: 500, message: '服务异常' };
+      },
+    },
+  });
+  const song = { id: '347230', source: 'netease' };
+  await assert.rejects(
+    () => h.comments.getComments(song, 'hot', '', 20),
+    (err) => err.code === 'auth-required' && /登录/.test(err.message),
+  );
+  mode = 'rate';
+  await assert.rejects(
+    () => h.comments.getComments(song, 'hot', '', 20),
+    (err) => err.code === 'rate-limited' && /频繁/.test(err.message),
+  );
+  mode = 'other';
+  await assert.rejects(() => h.comments.getComments(song, 'hot', '', 20), /500/);
+
+  h.replies.networkError = new Error('socket closed');
+  await assert.rejects(
+    () => h.comments.getComments(song, 'hot', '', 20),
+    (err) => err.code === 'network' && /网络/.test(err.message),
+  );
+});
+
+test('评论：楼中楼 floor/get 参数与分页游标、回复引用映射、空页终止', async () => {
+  const h = makeHarness({
+    routes: {
+      '/api/resource/comment/floor/get': (body) => {
+        assert.equal(body.parentCommentId, '5031795');
+        assert.equal(body.threadId, 'R_SO_4_347230');
+        assert.equal(body.time, -1);
+        assert.equal(body.limit, 2);
+        if (body.offset === 0) {
+          return {
+            code: 200,
+            data: {
+              ownerComment: commentFixture(5031795),
+              comments: [
+                commentFixture(801, {
+                  time: 1767000000,
+                  beReplied: [
+                    {
+                      beRepliedCommentId: 5031795,
+                      content: '主楼',
+                      user: { userId: 1, nickname: '楼主人' },
+                    },
+                  ],
+                }),
+                commentFixture(802),
+              ],
+              hasMore: true,
+              totalCount: 3,
+            },
+          };
+        }
+        return {
+          code: 200,
+          data: { comments: [commentFixture(803)], hasMore: false, totalCount: 3 },
+        };
+      },
+    },
+  });
+  const song = { id: '347230', source: 'netease' };
+  const page1 = await h.comments.getReplies(song, '5031795', '', 2);
+  assert.equal(h.calls[0].apiPath, '/api/resource/comment/floor/get');
+  assert.equal(h.calls[0].crypto, 'eapi');
+  assert.deepEqual(page1.items.map((x) => x.id), ['801', '802']);
+  assert.equal(page1.items[0].createdAtMs, 1767000000000);
+  assert.equal(page1.items[0].replyTo.nickname, '楼主人');
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.nextCursor, 'o:2');
+  assert.equal(page1.total, 3);
+
+  const page2 = await h.comments.getReplies(song, '5031795', page1.nextCursor, 2);
+  assert.equal(h.calls[1].body.offset, 2);
+  assert.deepEqual(page2.items.map((x) => x.id), ['803']);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.nextCursor, undefined);
+
+  await assert.rejects(
+    () => h.comments.getReplies(song, '', '', 10),
+    /缺少评论 id/,
+  );
 });
 
 // ---------- 资料库 ----------

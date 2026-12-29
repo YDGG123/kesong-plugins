@@ -1482,6 +1482,182 @@ module.exports.activate = function (host) {
     return null;
   }
 
+  // ---------- 歌曲评论（只读） ----------
+
+  function commentCursorOffset(cursor) {
+    var text = asText(cursor);
+    if (text.indexOf('o:') === 0) {
+      var n = Number(text.slice(2));
+      if (isFinite(n) && n >= 0) return Math.floor(n);
+    }
+    return 0;
+  }
+
+  function ensureCommentOk(json, what) {
+    var code = json && json.code;
+    if (code === 200) return json;
+    if (code === 301 || code === 302 || code === 401) {
+      throw host.sources.error('auth-required', '查看评论需要先在网易云登录');
+    }
+    if (isRateLimitedCode(code)) {
+      throw host.sources.error('rate-limited', '网易云评论请求太频繁，请稍后重试');
+    }
+    var msg = asText(json && (json.message || json.msg));
+    throw new Error(
+      '网易云' + (what || '评论') + '失败' +
+      (code != null ? '（' + code + '）' : '') +
+      (msg ? '：' + msg : ''),
+    );
+  }
+
+  function mapComment(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var id = raw.commentId != null ? asText(raw.commentId) : '';
+    var content = asText(raw.content);
+    if (!id || !content) return null;
+    var u = raw.user && typeof raw.user === 'object' ? raw.user : {};
+    var ts = asInt(raw.time);
+    if (ts > 0 && ts < 100000000000) ts = ts * 1000;
+    var out = {
+      id: id,
+      content: content,
+      createdAtMs: ts > 0 ? ts : 0,
+      user: {
+        nickname: asText(u.nickname) || '网易云用户',
+        avatarUrl: httpsImage(u.avatarUrl),
+      },
+    };
+    if (u.userId != null) out.user.id = asText(u.userId);
+    if (raw.likedCount != null) out.likedCount = Math.max(0, asInt(raw.likedCount));
+    if (typeof raw.liked === 'boolean') out.liked = raw.liked;
+    var replyRaw =
+      raw.replyCount != null
+        ? raw.replyCount
+        : raw.showFloorComment && raw.showFloorComment.replyCount;
+    if (replyRaw != null) out.replyCount = Math.max(0, asInt(replyRaw));
+    var be = Array.isArray(raw.beReplied) && raw.beReplied.length
+      ? raw.beReplied[0]
+      : null;
+    if (be && typeof be === 'object') {
+      var rUser = be.user || be.beRepliedUser || {};
+      var ref = {
+        commentId:
+          be.beRepliedCommentId != null ? asText(be.beRepliedCommentId) : '',
+        nickname: asText(rUser.nickname),
+        content: asText(be.content),
+      };
+      if (ref.commentId || ref.nickname || ref.content) out.replyTo = ref;
+    }
+    return out;
+  }
+
+  function mapCommentList(list) {
+    var out = [];
+    if (!Array.isArray(list)) return out;
+    for (var i = 0; i < list.length; i++) {
+      var dto = mapComment(list[i]);
+      if (dto) out.push(dto);
+    }
+    return out;
+  }
+
+  function commentSongId(song) {
+    if (!song || typeof song !== 'object') return '';
+    var data = song.data && typeof song.data === 'object' ? song.data : {};
+    var id = data.id != null && asText(data.id) !== '' ? data.id : song.id;
+    return asText(id);
+  }
+
+  async function getComments(song, sort, cursor, limit) {
+    var songId = commentSongId(song);
+    if (!songId) throw new Error('缺少歌曲 id，无法加载评论');
+    var size = clampInt(limit, 1, 50);
+    if (!size) size = 20;
+    var offset = commentCursorOffset(cursor);
+    var mode = asText(sort).toLowerCase() === 'latest' ? 'latest' : 'hot';
+    var numericId = Number(songId);
+    var json;
+    try {
+      json = await eapi(
+        '/api/v1/resource/comments/R_SO_4_' + encodeURIComponent(songId),
+        { rid: isFinite(numericId) ? numericId : songId, limit: size, offset: offset },
+        { timeout: 20000 },
+      );
+    } catch (err) {
+      if (err && typeof err.code === 'string' && err.code) throw err;
+      throw host.sources.error('network', '评论加载失败，请检查网络后重试');
+    }
+    ensureCommentOk(json, '评论');
+    var latest = mapCommentList(json.comments);
+    var hot = mapCommentList(json.hotComments);
+    var items;
+    var hasMore = false;
+    var nextCursor = '';
+    if (mode === 'latest') {
+      items = latest;
+      var more = json.more === true || json.more === 1 || json.more === 'true';
+      if (more && items.length > 0) {
+        hasMore = true;
+        nextCursor = 'o:' + (offset + items.length);
+      }
+    } else {
+      // 热评接口空值时用同页最新评论兜底；首版热评只取第一页，不翻页。
+      items = hot.length ? hot : latest;
+    }
+    var page = { items: items, hasMore: hasMore };
+    if (nextCursor) page.nextCursor = nextCursor;
+    if (json.total != null) {
+      var total = Math.max(0, asInt(json.total));
+      if (total > 0) page.total = total;
+    }
+    return page;
+  }
+
+  async function getReplies(song, commentId, cursor, limit) {
+    var songId = commentSongId(song);
+    var parentId = asText(commentId);
+    if (!songId) throw new Error('缺少歌曲 id，无法加载回复');
+    if (!parentId) throw new Error('缺少评论 id，无法加载回复');
+    var size = clampInt(limit, 1, 50);
+    if (!size) size = 10;
+    var offset = commentCursorOffset(cursor);
+    var json;
+    try {
+      json = await eapi(
+        '/api/resource/comment/floor/get',
+        {
+          parentCommentId: parentId,
+          threadId: 'R_SO_4_' + songId,
+          time: -1,
+          limit: size,
+          offset: offset,
+        },
+        { timeout: 15000 },
+      );
+    } catch (err) {
+      if (err && typeof err.code === 'string' && err.code) throw err;
+      throw host.sources.error('network', '回复加载失败，请检查网络后重试');
+    }
+    ensureCommentOk(json, '回复');
+    var data = json.data && typeof json.data === 'object' ? json.data : {};
+    var items = mapCommentList(data.comments);
+    var total = data.totalCount != null ? Math.max(0, asInt(data.totalCount)) : null;
+    var hasMore;
+    if (data.hasMore != null) {
+      hasMore = data.hasMore === true || data.hasMore === 1 || data.hasMore === 'true';
+    } else if (total != null) {
+      hasMore = total > offset + items.length;
+    } else {
+      hasMore = false;
+    }
+    var nextCursor = hasMore && items.length > 0 ? 'o:' + (offset + items.length) : '';
+    if (!nextCursor) hasMore = false;
+    var page = { items: items, hasMore: hasMore };
+    if (nextCursor) page.nextCursor = nextCursor;
+    if (total != null && total > 0) page.total = total;
+    return page;
+  }
+
   // ---------- 注册 ----------
 
   host.sources.register({
@@ -1499,6 +1675,10 @@ module.exports.activate = function (host) {
         getAudioSource: getAudioSource,
       },
       'lyrics@1': { getLyrics: getLyrics },
+      'comments@1': {
+        getComments: getComments,
+        getReplies: getReplies,
+      },
       'auth@1': {
         getLoginMethods: getLoginMethods,
         createQrLogin: createQrLogin,
