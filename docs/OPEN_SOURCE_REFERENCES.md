@@ -13,7 +13,7 @@
 | 参考项目 | 仓库地址 | 许可证 | 对应能力 |
 | --- | --- | --- | --- |
 | MoeKoeMusic | <https://github.com/MoeKoeMusic/MoeKoeMusic>（原 `iAJue/MoeKoeMusic`） | GPL-2.0 | 早期产品形态，以及酷狗概念版账号、云歌单、歌单增删、每日 VIP 等接口方案调研；最终 Flutter 与插件实现独立重写，未复用源码 |
-| KuGouMusicApi | <https://github.com/MakcRe/KuGouMusicApi> | MIT | 酷狗搜索、歌词、取流、账号歌单、喜欢、私人 FM、每日推荐、概念版身份与设备注册等接口协议与参数结构；歌单搜索（`/v1/search/special`）与公开歌单曲目（`/pubsongs/v2/get_other_list_file_nofilt`）的协议字段参考；歌曲评论读取（`/r/v1/rank/newest`、`/r/v1/rank/topliked`、`/mcomment/v1/hot_replylist`）与写入（`commentsv3/add`、`commentsv2/reply`、`commentsv2/delcomment`，`module/comment_*` 与 `util/helper.js` 的 `signParamsKey`）的协议参考；读取、楼层回复与发主楼已于 2026-12-30 在 VIVO 真机酷狗账号验证，回复 `extdata` 需用原始歌曲 hash（1.3.1 修复，待复测）与删除待下次真机复测 |
+| KuGouMusicApi | <https://github.com/MakcRe/KuGouMusicApi> | MIT | 酷狗搜索、歌词、取流、账号歌单、喜欢、私人 FM、每日推荐、概念版身份与设备注册等接口协议与参数结构；歌单搜索（`/v1/search/special`）与公开歌单曲目（`/pubsongs/v2/get_other_list_file_nofilt`）的协议字段参考；歌曲评论读取（`/r/v1/rank/newest`、`/r/v1/rank/topliked`、`/mcomment/v1/hot_replylist`）与写入（`commentsv3/add`、`commentsv2/reply`、`commentsv2/delcomment`，`module/comment_*` 与 `util/helper.js` 的 `signParamsKey`）的协议参考；读取、楼层回复、发主楼、回复楼中楼与删除已于 2026-12-30 在 VIVO 真机酷狗账号验证；楼层回复按参考实现不发送 `extdata`（1.3.2 修复 `20006`） |
 
 ## 二、QQ 音乐能力
 

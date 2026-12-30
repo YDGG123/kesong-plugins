@@ -3343,7 +3343,6 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
       key: await commentParamKey(clienttime, mid, ''),
       uuid: '-',
       dfid: dev.dfid,
-      extdata: commentHash(song),
       content: text,
       tid: parentId,
       is_t: 1,

@@ -186,7 +186,7 @@ const song = {
 };
 
 test('酷狗插件声明 comments@1 与完整评论读写能力', () => {
-  assert.equal(manifest.version, '1.3.1');
+  assert.equal(manifest.version, '1.3.2');
   assert.ok(manifest.sources[0].requires.includes('comments@1'));
   const { comments } = loadPlugin();
   assert.equal(typeof comments.getComments, 'function');
@@ -341,7 +341,7 @@ test('酷狗回复与删除评论：参数、key、楼中楼 tid 与登录态校
   assert.equal(replyReq.options.query.is_t, 1);
   assert.equal(replyReq.options.query.pid, 0);
   assert.equal(replyReq.options.query.content, '回复内容');
-  assert.equal(replyReq.options.query.extdata, song.id);
+  assert.equal('extdata' in replyReq.options.query, false);
   assert.equal(
     replyReq.options.query.key,
     md5('3116' + SALT + '11440' + replyReq.options.query.clienttime + replyReq.options.query.mid)
