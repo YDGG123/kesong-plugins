@@ -112,6 +112,49 @@ function loadPlugin({ loggedIn = false } = {}) {
       },
     }),
     count: envelope({ response: { count: 412170 } }),
+    replies: envelope({
+      CommentList: {
+        Comments: [
+          qqComment({
+            CmId: '1!reply-one',
+            Content: '楼中楼回复一',
+            Nick: '回复者甲',
+            PraiseNum: 12,
+            ReplyCnt: 0,
+            IsSelf: 1,
+            SeqNo: '1127616203456699648',
+            RankScore: '12',
+            RepliedComments: [{
+              CmId: LONG_CMID,
+              Nick: '听歌的人',
+              Content: 'QQ 音乐热评',
+            }],
+          }),
+          qqComment({
+            CmId: '1!reply-blank',
+            Content: '   ',
+            Nick: '空白回复',
+            RankScore: '9',
+            SeqNo: '1127616203456699649',
+          }),
+          qqComment({
+            CmId: '1!reply-two',
+            Content: '楼中楼回复二',
+            Nick: '回复者乙',
+            Avatar: '',
+            PubTime: 1798550400000,
+            PraiseNum: 0,
+            ReplyCnt: 0,
+            IsPraised: 0,
+            IsSelf: 0,
+            SeqNo: '1127616203456699650',
+            RankScore: '0',
+          }),
+        ],
+        HasMore: 1,
+        Total: 166,
+      },
+    }),
     add: envelope({ SubCode: 0, Msg: '', AddedCmId: '1!added' }),
     del: envelope({ SubCode: 0, Msg: '' }),
     detail: envelope({ track_info: { id: 97773, mid: '0039MnYb0qxYhV', name: '晴天', singer: [{ name: '周杰伦' }], album: { name: '叶惠美', mid: 'album-mid' }, interval: 269 } }),
@@ -133,6 +176,7 @@ function loadPlugin({ loggedIn = false } = {}) {
         const method = body.req_0.method;
         if (moduleName === 'music.globalComment.CommentRead') {
           if (replies.readSeq.length) return response(replies.readSeq.shift());
+          if (method === 'GetReplyCommentList') return response(replies.replies);
           return response(method === 'GetHotCommentList' ? replies.hot : replies.fresh);
         }
         if (moduleName === 'music.globalComment.CommentCountSrv') {
@@ -225,15 +269,15 @@ function dataRequests(requests, method) {
     r.options.json.req_0.method === method);
 }
 
-test('QQ 插件声明 comments@1：只读热评/最新、发主楼、删自己的评论', () => {
-  assert.equal(manifest.version, '1.5.0');
+test('QQ 插件声明 comments@1：只读热评/最新/楼中楼、发主楼、删自己的评论', () => {
+  assert.equal(manifest.version, '1.5.1');
   assert.ok(manifest.sources[0].requires.includes('comments@1'));
   const { comments } = loadPlugin();
   assert.equal(typeof comments.getComments, 'function');
+  assert.equal(typeof comments.getReplies, 'function');
   assert.equal(typeof comments.postComment, 'function');
   assert.equal(typeof comments.deleteComment, 'function');
-  assert.equal(comments.getReplies, undefined, 'QQ 楼中楼协议未实测，首版不注册');
-  assert.equal(comments.postReply, undefined);
+  assert.equal(comments.postReply, undefined, 'QQ 楼中楼写入待真机验证后再注册');
   assert.equal(comments.likeComment, undefined);
 });
 
@@ -353,6 +397,114 @@ test('QQ 歌曲缺少数字 id 时按 songmid 查详情解析后读评论', asyn
   assert.ok(detailReq);
   assert.deepEqual(detailReq.options.json.req_0.param, { song_type: 0, song_mid: '0039MnYb0qxYhV' });
   assert.equal(page.items.length, 2);
+});
+
+test('QQ 楼中楼热评匿名读取：RootCmId、引用对象与首页总数', async () => {
+  const { comments, requests } = loadPlugin();
+  const first = await comments.getReplies(song, LONG_CMID, '', 10);
+  const reads = dataRequests(requests, 'GetReplyCommentList');
+  assert.equal(reads.length, 1);
+  assert.deepEqual(reads[0].options.json.req_0.param, {
+    RootCmId: LONG_CMID,
+    LastCommentSeqNo: '',
+    PageSize: 10,
+    LastRankScore: '',
+    RankType: 1,
+    PicEnable: 1,
+  });
+  assert.equal(reads[0].options.json.comm.qq, undefined, '匿名读取楼中楼不应携带登录账号');
+  assert.equal(reads[0].options.headers.Cookie, undefined);
+  assert.equal(reads[0].options.cookies, false);
+  assert.equal(first.items.length, 2, '空白正文回复应过滤');
+  assert.equal(first.items[0].id, '1!reply-one');
+  assert.equal(first.items[0].content, '楼中楼回复一');
+  assert.equal(first.items[0].user.nickname, '回复者甲');
+  assert.equal(first.items[0].likedCount, 12);
+  assert.equal(first.items[0].replyCount, 0);
+  assert.equal(first.items[0].canDelete, false, '匿名态不能标记可删除');
+  assert.deepEqual(first.items[0].replyTo, {
+    commentId: LONG_CMID,
+    nickname: '听歌的人',
+    content: 'QQ 音乐热评',
+  });
+  assert.equal(first.items[1].user.nickname, '回复者乙');
+  assert.equal(first.items[1].createdAtMs, 1798550400000, '毫秒时间戳不应再次乘 1000');
+  assert.equal(first.items[1].likedCount, 0);
+  assert.equal(first.items[1].liked, false);
+  assert.equal(first.total, 166);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.nextCursor, '0|1127616203456699650', '末条是 0 赞，仍应带 RankScore 与 SeqNo 作为稳定游标');
+});
+
+test('QQ 楼中楼翻页：游标同时传 LastRankScore 与 LastCommentSeqNo，翻页不再覆盖总数', async () => {
+  const { comments, requests, replies } = loadPlugin();
+  replies.replies = envelope({
+    CommentList: {
+      Comments: [qqComment({
+        CmId: '1!reply-next',
+        Content: '下一页回复',
+        Nick: '回复者丙',
+        PraiseNum: 0,
+        ReplyCnt: 0,
+        SeqNo: '1127616203456699651',
+        RankScore: '0',
+      })],
+      HasMore: 0,
+      Total: 0,
+    },
+  });
+  const page = await comments.getReplies(song, LONG_CMID, '0|1127616203456699650', 10);
+  const read = dataRequests(requests, 'GetReplyCommentList')[0];
+  assert.equal(read.options.json.req_0.param.LastRankScore, '0');
+  assert.equal(read.options.json.req_0.param.LastCommentSeqNo, '1127616203456699650');
+  assert.equal(page.items.length, 1);
+  assert.equal(page.total, null, '翻页接口返回的 Total=0 不应覆盖首页总数');
+  assert.equal(page.hasMore, false);
+  assert.equal(page.nextCursor, '');
+});
+
+test('QQ 楼中楼边界：空回复目标拒绝、单页最多 20 条、游标不前进时停止翻页、登录失效匿名回退', async () => {
+  const { comments, requests, replies } = loadPlugin();
+  await assert.rejects(() => comments.getReplies(song, '   ', '', 10), (err) => err.code === 'invalid-argument');
+  assert.equal(requests.length, 0);
+  await comments.getReplies(song, LONG_CMID, '', 50);
+  assert.equal(dataRequests(requests, 'GetReplyCommentList')[0].options.json.req_0.param.PageSize, 20);
+
+  replies.replies = envelope({
+    CommentList: {
+      Comments: [qqComment({
+        CmId: '1!reply-repeat',
+        Content: '重复游标',
+        RankScore: '0',
+        SeqNo: '1127616203456699650',
+      })],
+      HasMore: 1,
+      Total: 166,
+    },
+  });
+  const stalled = await comments.getReplies(song, LONG_CMID, '0|1127616203456699650', 10);
+  assert.equal(stalled.hasMore, false, '游标与请求相同不能再返回 hasMore');
+  assert.equal(stalled.nextCursor, '');
+
+  const anon = loadPlugin({ loggedIn: true });
+  anon.replies.readSeq = [
+    { code: 0, req_0: { code: 1000, data: null } },
+    envelope({ CommentList: { Comments: [qqComment({
+      CmId: '1!reply-fallback', Content: '匿名回退', RankScore: '1', SeqNo: '1',
+    })], HasMore: 0, Total: 1 } }),
+  ];
+  const fallback = await anon.comments.getReplies(song, LONG_CMID, '', 10);
+  assert.equal(fallback.items.length, 1);
+  const fallbackReads = dataRequests(anon.requests, 'GetReplyCommentList');
+  assert.equal(fallbackReads.length, 2);
+  assert.equal(fallbackReads[0].options.json.comm.qq, '10001');
+  assert.equal(fallbackReads[1].options.json.comm.qq, undefined);
+});
+
+test('QQ 楼中楼返回异常列表时保留明确错误', async () => {
+  const { comments, replies } = loadPlugin();
+  replies.replies = envelope({ CommentList: null });
+  await assert.rejects(() => comments.getReplies(song, LONG_CMID, '', 10), /加载回复失败：返回格式异常/);
 });
 
 test('QQ 发评论：登录态、参数字段与内容校验，失败保留明确错误', async () => {

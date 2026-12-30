@@ -21,8 +21,9 @@
 
 | 参考项目 | 仓库地址 | 许可证 | 对应能力 |
 | --- | --- | --- | --- |
-| qq-music-api（`yakult-green-tea`） | <https://github.com/yakult-green-tea/qq-music-api> | MIT | 微信扫码、手机 QQ 扫码、凭证字段、账号资料、歌单、喜欢、会员、云端写入、每日推荐、猜你喜欢；不喜欢列表与增删接口协议；歌曲评论读取（`music.globalComment.CommentRead` 的热评 / 最新与 `CommentCountSrv.GetCmCount`）与写入（`CommentWriteServer.AddComment` / `DelComment`）的协议调研；经匿名只读公网验证及 VIVO 真机 QQ 账号读写 / 删除实测后独立实现 |
+| qq-music-api（`yakult-green-tea`） | <https://github.com/yakult-green-tea/qq-music-api> | MIT | 微信扫码、手机 QQ 扫码、凭证字段、账号资料、歌单、喜欢、会员、云端写入、每日推荐、猜你喜欢；不喜欢列表与增删接口协议；歌曲评论读取（`music.globalComment.CommentRead` 的热评 / 最新、楼中楼 `GetReplyCommentList` 与 `CommentCountSrv.GetCmCount`）与写入（`CommentWriteServer.AddComment` / `DelComment`）的协议调研；热评 / 最新 / 楼中楼只读经匿名公网验证，主楼读写 / 删除经 VIVO 真机 QQ 账号实测后独立实现 |
 | qq-music-api（`Rain120`，上游原作者） | <https://github.com/Rain120/qq-music-api> | MIT | 上述项目的上游协议整理与原始 MIT 许可证 |
+| CSDN 公开协议分析《QQ音乐sign，jsvmp算法推导》 | <https://blog.csdn.net/qq_37438485/article/details/124420854> | 公开技术博文（仅作协议事实参考） | QQ 音乐楼中楼读取 `music.globalComment.CommentRead / GetReplyCommentList` 的方法名与参数结构核对；返回结构与翻页行为另经匿名公网请求验证，未复制文章或代码 |
 | QQMusicApi（`L-1124`） | <https://github.com/l-1124/QQMusicApi> | GPL-3.0 | 手机号验证码登录、安全验证流程、QQ 音乐 App 扫码（`CreateQRCode` + MQTT 5）、不喜欢接口参数与字段语义 |
 | SoundIsle | <https://github.com/obsidianplusplus/SoundIsle> | GPL-3.0 | 手机号登录交互、官方安全验证页域名策略、登录态字段推断与错误文案语义 |
 | CurrentMusicX | <https://github.com/bileizhen/CurrentMusicX> | GPL-3.0 | 猜你喜欢场景目录 `GetRadioSceneConfigs` 与场景池协议事实（仅核对协议，未复制源码） |

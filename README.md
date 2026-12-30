@@ -28,7 +28,7 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 
 | 插件 id | 来源 id | 能力 |
 |---|---|---|
-| `kesong-qq` | `qq` | 搜索（歌曲与歌单）、vkey 取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1`、`comments@1`（评论最热 / 最新读取、评论数，发主楼评论、删除自己的评论；点赞与楼中楼首版未接入） |
+| `kesong-qq` | `qq` | 搜索（歌曲与歌单）、vkey 取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1`、`comments@1`（评论最热 / 最新与楼中楼热评只读、评论数，发主楼评论、删除自己的评论；楼中楼写入与点赞待真机验证） |
 | `kesong-qqbackup` | `qqbackup` | QQ 音乐的社区备用音源（cyapi 320K MP3 优先、巡回寺 API M4A AAC 兜底，`foreignSongs: true`） |
 | `kesong-vkeys` | `vkeys` | 已下线；旧 QQ 音乐社区备用音源，由 `kesong-qqbackup` 替代 |
 | `kesong-jbsou` | `jbsou` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |

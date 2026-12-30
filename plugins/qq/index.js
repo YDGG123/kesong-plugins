@@ -3560,6 +3560,40 @@ module.exports.activate = function (host) {
     };
   }
 
+  // 楼中楼热评游标：QQ 的 LastRankScore 在点赞数并列（尤其 0 赞）时无法单独翻页，
+  // 必须同时带上最后一条的 LastCommentSeqNo 作为同一排序内的稳定游标。
+  function parseReplyCursor(cursor) {
+    var text = asText(cursor);
+    if (!text) return { score: '', seq: '' };
+    var idx = text.indexOf('|');
+    if (idx <= 0) return { score: '', seq: '' };
+    return {
+      score: text.substring(0, idx),
+      seq: text.substring(idx + 1)
+    };
+  }
+
+  function qqReplyDto(item, session) {
+    var dto = qqCommentDto(item, session);
+    if (!dto) return null;
+    var refs = Array.isArray(item.RepliedComments) ? item.RepliedComments : [];
+    for (var i = 0; i < refs.length; i++) {
+      var ref = refs[i];
+      if (!ref || typeof ref !== 'object') continue;
+      var refId = asText(ref.CmId);
+      var refNick = asText(ref.Nick);
+      var refContent = asText(ref.Content);
+      if (!refId && !refNick && !refContent) continue;
+      dto.replyTo = {
+        commentId: refId,
+        nickname: refNick,
+        content: refContent
+      };
+      break;
+    }
+    return dto;
+  }
+
   async function getComments(song, sort, cursor, limit) {
     var pageSize = Math.max(1, Math.min(50, asInt(limit) || 20));
     var parsedCursor = parseCommentCursor(cursor);
@@ -3624,6 +3658,58 @@ module.exports.activate = function (host) {
       nextCursor: nextCursor,
       hasMore: hasMore,
       total: total
+    };
+  }
+
+  async function getReplies(song, commentId, cursor, limit) {
+    var rootId = asText(commentId);
+    if (!rootId) throw commentInvalidError('回复目标不存在，请刷新评论后再试');
+    // QQ 楼中楼单页上限实测为 20，超过会被网关以 10000 拒绝。
+    var pageSize = Math.max(1, Math.min(20, asInt(limit) || 10));
+    var parsedCursor = parseReplyCursor(cursor);
+    var session = await ensureSession();
+    var param = {
+      RootCmId: rootId,
+      LastCommentSeqNo: parsedCursor.seq,
+      PageSize: pageSize,
+      LastRankScore: parsedCursor.score,
+      RankType: 1,
+      PicEnable: 1
+    };
+    var data = await qqCommentReadCall('music.globalComment.CommentRead', 'GetReplyCommentList', param, session);
+    var list = data && typeof data === 'object' ? data.CommentList : null;
+    if (!list || typeof list !== 'object') {
+      throw host.sources.error('plugin-error', '加载回复失败：返回格式异常');
+    }
+    var rawList = Array.isArray(list.Comments) ? list.Comments : [];
+    var items = [];
+    var lastScore = '';
+    var lastSeq = '';
+    for (var i = 0; i < rawList.length; i++) {
+      var raw = rawList[i];
+      if (raw && typeof raw === 'object') {
+        var score = asText(raw.RankScore);
+        if (!score) score = asText(raw.PraiseNum);
+        if (score) lastScore = score;
+        var seq = asText(raw.SeqNo);
+        if (seq) lastSeq = seq;
+      }
+      var dto = qqReplyDto(raw, session);
+      if (dto) items.push(dto);
+    }
+    var hasMoreFlag = commentFlag(list.HasMore);
+    var nextCursor = hasMoreFlag && lastScore && lastSeq && rawList.length > 0
+      ? lastScore + '|' + lastSeq
+      : '';
+    if (nextCursor === asText(cursor)) nextCursor = '';
+    var hasMore = nextCursor.length > 0;
+    var listTotal = commentNonNegInt(list.Total);
+    var hasCursor = parsedCursor.score.length > 0;
+    return {
+      items: items,
+      nextCursor: nextCursor,
+      hasMore: hasMore,
+      total: !hasCursor ? listTotal : null
     };
   }
 
@@ -3700,6 +3786,7 @@ module.exports.activate = function (host) {
       },
       'comments@1': {
         getComments: getComments,
+        getReplies: getReplies,
         postComment: postComment,
         deleteComment: deleteComment
       },

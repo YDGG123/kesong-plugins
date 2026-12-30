@@ -5,7 +5,7 @@
 
 本文档用于公开说明可颂音乐中 **QQ 音乐账号登录、每日推荐与私人电台**能力的参考来源、参考范围与许可证信息，适用于：
 
-- 官方插件 `kesong-qq`（`plugins/qq/index.js`）中的微信扫码、手机 QQ 扫码、QQ 音乐 App 扫码、手机号验证码登录，以及每日推荐、猜你喜欢（听歌模式、音乐风格与场景）、不喜欢同步与歌曲评论实现（`kesong-qq` 1.5.0）；
+- 官方插件 `kesong-qq`（`plugins/qq/index.js`）中的微信扫码、手机 QQ 扫码、QQ 音乐 App 扫码、手机号验证码登录，以及每日推荐、猜你喜欢（听歌模式、音乐风格与场景）、不喜欢同步与歌曲评论实现（`kesong-qq` 1.5.1）；
 - 可颂音乐宿主（App）中的通用短信登录弹层、应用内隔离网页弹层、腾讯安全验证页入口（`lib/features/plugins/auth/plugin_auth_models.dart`、`plugin_account_manager.dart`、`ui/plugin_login_sheet.dart`），以及 QQ 音乐 App 扫码使用的通用 WebSocket 桥（`lib/features/plugins/capabilities/plugin_websocket.dart`、`host_bridge.dart`、`runtime/plugin_js_glue.dart`）。
 
 相关实现均为独立编写的 Dart / JavaScript 代码；下方开源项目用于确认公开协议流程、接口参数、返回结构与错误码语义，**没有直接复制或翻译其源码文件**。仅包含对第三方公开协议事实与错误码含义的参考。若后续需要直接复用其中代码，应同时遵守对应项目的许可证（尤其是 GPL-3.0 的署名与相同方式共享要求）。
@@ -58,14 +58,15 @@
 | --- | --- | --- | --- |
 | `L-1124/QQMusicApi` | <https://github.com/l-1124/QQMusicApi> | GPL-3.0 | `music.globalComment.CommentRead` 的 `GetHotCommentList` / `GetNewCommentList`（`BizType`、`BizId`、`PageSize`、`PageNum`、`LastCommentSeqNo` 取上一页最后一条 `SeqNo`）、`music.globalComment.CommentCountSrv` 的 `GetCmCount`（`request.biz_id / biz_type / biz_sub_type`）、`music.globalComment.CommentWriteServer` 的 `AddComment`（`Content` / `BizType` / `BizId` / `RepliedCmId`）与 `DelComment`（`CommentId`）参数及 `SubCode` 语义；参考 `qqmusic_api/modules/comment.py` 与 `qqmusic_api/models/comment.py` |
 
-- 公开只读接口（热评、最新、评论数与翻页游标）于 2026-12-30 经匿名公网请求核对返回结构；发主楼评论与删除自己的评论已于 2026-12-30 在 VIVO 真机可颂 App 内用真实 QQ 登录账号实测成功（含评论总数刷新与删除后恢复）；楼中楼与点赞协议尚未在真实账号验证，因此首版未注册 `getReplies` / `postReply` / `likeComment`，不猜测未验证的接口。
+- 公开只读接口（热评、最新、评论数与翻页游标）于 2026-12-30 经匿名公网请求核对返回结构；发主楼评论与删除自己的评论已于 2026-12-30 在 VIVO 真机可颂 App 内用真实 QQ 登录账号实测成功（含评论总数刷新与删除后恢复）。
+- 楼中楼只读（`kesong-qq 1.5.1`，`getReplies`）参考 CSDN 公开协议分析文章《QQ音乐sign，jsvmp算法推导》确认 `music.globalComment.CommentRead / GetReplyCommentList` 的方法名与 `RootCmId`、`LastCommentSeqNo`、`PageSize`、`LastRankScore`、`RankType`、`PicEnable` 参数结构（<https://blog.csdn.net/qq_37438485/article/details/124420854>），并经匿名公网请求核对：`RankType=1` 为按 `RankScore` 降序的热评排序，单页最多 20 条（30 及以上返回 `10000`），点赞数并列（尤其 0 赞）时必须同时以 `LastRankScore` 与 `LastCommentSeqNo` 组成排他游标才能稳定翻页；`RepliedComments[0]` 映射为楼中楼回复对象。楼中楼写入（`postReply`）与点赞协议尚未在真实账号验证，暂不注册，不猜测未验证的接口。此部分仅作公开协议事实与参数参考，由插件独立实现，未复制文章或项目源码。
 - 评论实现由可颂独立编写，未复制原项目源码。
 
 
 
 ## 我们的实现范围
 
-- 插件侧（`kesong-qq` 1.4.3）：
+- 插件侧（`kesong-qq` 1.5.1）：
   - 推荐能力注册 `recommendations@1`：`getDailySongs()` 调用每日推荐接口返回当天歌曲；`getRecommendationEntries()` 只返回「猜你喜欢」（`guess`，`personal: true`）一个入口，不再暴露雷达刷歌；`getFmChannels()` 复用该入口作为可直达频道；`getFmOptions(channelId)` 调用 `GetRadioSceneConfigs` 解析「听歌模式」（探索 / 默认 / 熟悉）与「音乐风格与场景」两组可选项，返回 `{groups, selectedId, subtitle}`，图标统一转 HTTPS 并过滤无效 `pool_id` / 空名称，优先按 `SelectConfigList` 选中，否则默认选中名称含「默认」或 `1000` 的模式；`getFmTracks(channelId, optionId)` 未传选项时按默认 `get_radio_track` 取一批，传入合法 `optionId` 时以 `ext.scene_id=<poolId 字符串>` 取对应池子（数字类型或非 `poolId` 的配置 Id 不生效，非法选项直接报错），按 520ms 节流且返回 `hasMore: true` 的无限流；`reportFmFeedback(song, report)` 沿用 `feedback.optionId` 领下一批，重复的 `play` / `garbage` 反馈只用于续批；账号黑名单「不喜欢」同步单独经 `mutations@1.getDislikes` / `editDislikes` 接入 `music.feedback.FeedbackBlack`：三个方法统一走签名路 `musics.fcg?sign=<zzc>`（Web 账号档案 `comm`：`ct=24`、`cv=4747474`、`platform=yqq.json`、`uin` 字符串、`g_tk=hash33(musickey, 5381)`，`zzc` 对实际发送的请求体字节计算），`getDislikes` 按 `Cmd: 3` + `Page` 拉取（下一页带整数 `SongLastid` 游标）并解析「歌手 - 歌名」与时间，`editDislikes(add, items)` 校验数字歌曲 ID 后调用 `AddDislike` / `CancelDislike`（`{Songs:[{ID, IdType:1}]}`），`Retcode` 缺失/非 0 或凭证失效均抛出可读错误；歌曲 DTO 的 `data.dislikeRef` 写入官方数字歌曲 ID；推荐接口返回凭证失效（`1000` / `104400` / `104401`）时转为 `authRequired`；「我的音乐偏好」滑条暂未接入；
   - `getLoginMethods` 暴露 `微信扫码`、`手机 QQ 扫码`、`QQ 音乐 App 扫码`、`手机号验证码` 四种方式；
   - `sendSmsCode(phone)` 调用 `SendPhoneAuthCode`，处理成功、`20276` 安全验证地址、频率限制与参数错误；
@@ -80,7 +81,7 @@
 - 测试：
   - 插件：`tests/qq-login.test.js`（Node 内置测试运行器，覆盖发码、验证码登录、安全验证、错误码、`loginType` 推断、边界输入，QQ 音乐 App 扫码的二维码创建、MQTT 重定向与订阅、二进制分包、扫码/成功/取消/过期/失败/凭据缺失事件、取消关闭连接、连接重试、重定向上限、非法重定向、订阅拒绝、旧宿主降级与保活 `PINGREQ`，以及不喜欢列表分页/重复条目/游标不前进收尾/结果码报错、签名路请求地址与 `zzc` 签名逐字节校验、Web 账号档案字段与 `g_tk` 计算、信封层错误码与登录失效区分及不喜欢写入参数校验）；
   - 宿主：`test/plugin_auth_test.dart`、`test/plugin_login_ui_test.dart`（安全验证地址校验、验证入口、打开失败提示与验证后重试）、`test/plugin_websocket_test.dart`（WSS/端口/白名单/权限校验、请求头透传、文本与二进制收发、超时、关闭事件、`dispose` 与 8 条连接上限）；
-  - 歌曲评论：插件 `tests/qq-comments.test.js` 覆盖匿名热评 / 最新读取、评论数与总数回退、翻页游标、凭证失效匿名回退、无数字 id 时详情解析、发主楼与删除评论参数和错误码；`tests/kugou-comments.test.js` 覆盖酷狗最热 / 最新、楼层回复、发评 / 回复 / 删除签名与错误映射；
+  - 歌曲评论：插件 `tests/qq-comments.test.js` 覆盖匿名热评 / 最新 / 楼中楼热评读取、评论数与总数回退、翻页游标、楼中楼引用对象与 `LastRankScore + LastCommentSeqNo` 游标、单页上限与游标不前进保护、凭证失效匿名回退、无数字 id 时详情解析、发主楼与删除评论参数和错误码；`tests/kugou-comments.test.js` 覆盖酷狗最热 / 最新、楼层回复、发评 / 回复 / 删除签名与错误映射；
   - 推荐能力：插件 `tests/qq-login.test.js`（共 21 项）覆盖入口声明、每日推荐解析 / 未登录 / 参数 / Cookie、猜你喜欢目录解析与去重 / 默认选中 / 空目录报错、选项校验与 `ext.scene_id` 取歌、选项反馈续批、凭证失效 `1000` 转登录；宿主 `test/plugin_cloud_test.dart`（`getRecommendationEntries`、`getFmOptions` 目录解析 / https 归一化 / 去重 / 默认选中 / 坏数据过滤、`getFmTracks` 选项透传与反馈 JSON `optionId`）、`test/app_flow_test.dart`（QQ 发现页单入口「猜你喜欢」替换私人 FM、点风格直接按选项开播、切回酷狗恢复）、`test/fm_plugin_mode_test.dart`（先展示目录不自动开播、点选开播、重复点不重开、反馈沿用选项、播放中换玩法重开、目录失败降级默认开播与重试、旧插件直接开播、来源透传、切账号停止与频道偏好隔离、未登录文案）。
 
 ## 许可证与更正
