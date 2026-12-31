@@ -86,7 +86,6 @@ function loadPlugin() {
         ],
       },
     },
-    tracker: { status: 1, url: [], backupUrl: [], extName: 'mp3', bitRate: 128000 },
     publicPlaylist: {
       error_code: 0,
       errmsg: '',
@@ -163,9 +162,6 @@ function loadPlugin() {
         if (String(url).includes('/pubsongs/v2/get_other_list_file_nofilt')) {
           return response(replies.publicPlaylist);
         }
-        if (String(url).includes('/i/v2/')) {
-          return response(replies.tracker);
-        }
         // 会员信息等附带请求统一返回空数据，避免测试依赖真实会员状态。
         return response({ status: 0, data: null });
       },
@@ -226,8 +222,7 @@ function loadPlugin() {
   moduleObj.exports.activate(host);
   const auth = host.sources.registered.capabilities['auth@1'];
   const search = host.sources.registered.capabilities['search@1'];
-  const playback = host.sources.registered.capabilities['playback.audio@1'];
-  return { auth, search, playback, requests, replies, secrets, storage, ui };
+  return { auth, search, requests, replies, secrets, storage, ui };
 }
 
 test('短信验证码先注册设备指纹，再用 v8 加密接口发送', async () => {
@@ -566,32 +561,4 @@ test('酷狗公开歌单不存在给出 not-found；缺 gid 明确报错', async
     (err) => err.code === 'not-found' && /没有找到这个歌单/.test(err.message),
   );
   await assert.rejects(() => search.getPlaylistTracks({ id: 'x', data: {} }, 1, 20), /缺少歌单 id/);
-});
-
-test('酷狗取流保留 backupUrl 作为备用地址，且过滤非音频协议与重复项', async () => {
-  const { playback, requests, replies, secrets, storage } = loadPlugin();
-  storage.set('device.v1', { dfid: 'dfid-server-1', mid: 'mid-1', registered: true });
-  await secrets.set('session', JSON.stringify({ token: 'token-1', userid: '4242' }));
-  replies.tracker = {
-    status: 1,
-    url: ['https://fs.w.kugou.com/primary.mp3?sign=a'],
-    backupUrl: [
-      'https://fs2.w.kugou.com/backup1.mp3?sign=b',
-      'https://fs.w.kugou.com/primary.mp3?sign=a',
-      'ftp://bad.example/ignored.mp3',
-      'https://fs3.w.kugou.com/backup2.mp3?sign=c',
-    ],
-    extName: 'mp3',
-    bitRate: 128000,
-  };
-  const result = await playback.getAudioSource(
-    { id: 'abcd1234', title: '测试歌曲', artist: '歌手', vip: false, durationMs: 180000, data: {} },
-    'standard',
-  );
-  assert.equal(result.url, 'https://fs.w.kugou.com/primary.mp3?sign=a');
-  assert.deepEqual(result.backupUrls, [
-    'https://fs2.w.kugou.com/backup1.mp3?sign=b',
-    'https://fs3.w.kugou.com/backup2.mp3?sign=c',
-  ]);
-  assert.ok(requests.some((req) => req.url.includes('/i/v2/')));
 });

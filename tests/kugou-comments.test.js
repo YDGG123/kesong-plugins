@@ -186,7 +186,7 @@ const song = {
 };
 
 test('酷狗插件声明 comments@1 与完整评论读写能力', () => {
-  assert.equal(manifest.version, '1.3.3');
+  assert.equal(manifest.version, '1.3.2');
   assert.ok(manifest.sources[0].requires.includes('comments@1'));
   const { comments } = loadPlugin();
   assert.equal(typeof comments.getComments, 'function');
