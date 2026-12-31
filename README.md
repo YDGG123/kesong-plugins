@@ -34,7 +34,7 @@ docs/QQ_LOGIN_SOURCES.md # QQ 音乐登录与推荐接口来源及许可证说�
 | `kesong-jbsou` | `jbsou` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-buguyy` | `buguyy` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
 | `kesong-mitu` | `mitu` | QQ / 酷狗 / 酷我 / 网易云音乐的社区备用音源（`foreignSongs: true`） |
-| `kesong-kugou` | `kugou` | 搜索（歌曲与歌单）、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1`、`comments@1`（评论最热 / 最新读取、楼层回复、评论数，发评论、回复、删除自己的评论；读取、楼层回复、发主楼、回复楼中楼与删除已真机验证（1.3.2 移除回复请求多余 `extdata` 修复 20006）；点赞首版未接入） |
+| `kesong-kugou` | `kugou` | 搜索（歌曲与歌单）、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1`、`comments@1`（评论最热 / 最新读取、楼层回复、评论数，发评论、回复、删除自己的评论；读取、楼层回复、发主楼、回复楼中楼与删除已真机验证（1.3.2 移除回复请求多余 `extdata` 修复 20006；1.3.3 取流保留 `backupUrl` 作为备用直链 `backupUrls`，主链播放失败时由宿主兜底切换）；点赞首版未接入） |
 | `kesong-netease` | `netease` | 扫码（网易云音乐 App / 微信）与官方网页手机号登录、搜索（歌曲与歌单）、取流、歌词、`auth@1`、`library@1`、`recommendations@1`、`mutations@1`、`comments@1`（评论读取、写入、删除与主楼/楼中楼点赞） |
 
 插件包发布在本仓库 `plugins-v*` 各版本 Release，`index.json` 中的下载地址与 SHA-256 对应其中的 `.mplugin` 文件。

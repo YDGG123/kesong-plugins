@@ -226,6 +226,26 @@ module.exports.activate = function (host) {
     return null;
   }
 
+  function collectUrls(raw, out) {
+    if (Array.isArray(raw)) {
+      for (var i = 0; i < raw.length; i++) collectUrls(raw[i], out);
+      return;
+    }
+    if (typeof raw !== 'string') return;
+    var text = raw.trim();
+    if (!/^https?:\/\//i.test(text)) return;
+    if (out.indexOf(text) < 0) out.push(text);
+  }
+
+  function resultUrls(body) {
+    var urls = [];
+    if (!body || typeof body !== 'object') return urls;
+    collectUrls(body.url, urls);
+    collectUrls(body.backupUrl, urls);
+    collectUrls(body.backup_url, urls);
+    return urls;
+  }
+
   async function requestJsonWithMeta(url, opts, what) {
     var res;
     try {
@@ -1903,14 +1923,16 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
 
   function resultFromBody(body, whatTrace) {
     if (!body || typeof body !== 'object') return null;
-    var link = firstUrl(body.url) || firstUrl(body.backupUrl) || firstUrl(body.backup_url);
-    if (!link) return null;
+    var urls = resultUrls(body);
+    if (!urls.length) return null;
+    var link = urls[0];
     if (isUnsupportedOgg(body.extName, link)) return null;
     var out = {
       url: link,
       format: asText(body.extName) || 'mp3',
       headers: { 'User-Agent': UA_PLAY }
     };
+    if (urls.length > 1) out.backupUrls = urls.slice(1, 9);
     if (typeof body.bitRate === 'number' && body.bitRate > 0) out.bitrate = Math.trunc(body.bitRate);
     if (whatTrace) out._trace = whatTrace;
     return out;
@@ -2133,13 +2155,7 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
       return null;
     }
     trace.push('getSongInfo: 成功');
-    var out = {
-      url: link,
-      format: asText(body.extName) || 'mp3',
-      headers: { 'User-Agent': UA_PLAY }
-    };
-    if (typeof body.bitRate === 'number' && body.bitRate > 0) out.bitrate = Math.trunc(body.bitRate);
-    return out;
+    return resultFromBody(body);
   }
 
   async function tryWithCredentials(song, hash, session, pref, trace) {
@@ -2303,6 +2319,9 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
       headers: result.headers || { 'User-Agent': UA_PLAY }
     };
     if (result.bitrate) out.bitrate = result.bitrate;
+    if (Array.isArray(result.backupUrls) && result.backupUrls.length) {
+      out.backupUrls = result.backupUrls.slice(0, 8);
+    }
     return out;
   }
 
