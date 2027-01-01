@@ -3151,38 +3151,10 @@ module.exports.activate = function (host) {
     return { items: items, total: total, hasMore: items.length > 0 && (list.length >= size || offset + items.length < total) };
   }
 
-  // 公开歌单取曲：匿名读取歌单详情，不依赖当前登录账号。
-  async function getPublicPlaylistTracks(playlist, page, pageSize) {
-    var raw = playlist && typeof playlist === 'object' ? playlist : {};
-    var pid = raw.id != null
-      ? asText(raw.id)
-      : (typeof playlist === 'string' || typeof playlist === 'number' ? asText(playlist) : '');
-    if (!pid || !/^\d+$/.test(pid)) throw new Error('缺少歌单 id');
-    var res = await host.net.fetch(CDINFO, {
-      query: {
-        disstid: pid, type: '1', json: '1', utf8: '1', onlysong: '0', format: 'json'
-      },
-      headers: { 'User-Agent': UA, 'Referer': 'https://y.qq.com/n/ryqq/playlist/' + pid },
-      timeout: 20000, cookies: false
-    });
-    if (!res.ok) throw host.sources.error('network', 'QQ 音乐歌单读取失败（HTTP ' + res.status + '）');
-    var body = await res.json();
-    if (!body || typeof body !== 'object') throw host.sources.error('parse', 'QQ 音乐歌单返回格式异常');
-    var code = asInt(body.code);
-    var cd = body.cdlist && Array.isArray(body.cdlist) ? body.cdlist[0] : null;
-    if (code !== 0 || !cd) {
-      throw host.sources.error('not-found', 'QQ 音乐没有找到这个歌单');
-    }
-    var rows = Array.isArray(cd.songlist) ? cd.songlist : [];
-    var total = asInt(cd.songnum);
-    if (!total) total = rows.length;
-    var p = clampInt(page, 1, 100000, 1);
-    var size = clampInt(pageSize, 1, 300, 300);
-    var start = (p - 1) * size;
-    var slice = rows.slice(start, start + size);
+  function mapPublicPlaylistItems(rows) {
     var items = [];
-    for (var i = 0; i < slice.length; i++) {
-      var raw = slice[i];
+    for (var i = 0; i < rows.length; i++) {
+      var raw = rows[i];
       if (!raw || typeof raw !== 'object') continue;
       var row = Object.assign({}, raw);
       row.name = plainText(raw.name != null ? raw.name : (raw.title != null ? raw.title : raw.songname));
@@ -3210,7 +3182,90 @@ module.exports.activate = function (host) {
         items.push(song);
       }
     }
-    return pageOf(items, total, start + slice.length < total);
+    return items;
+  }
+
+  // 新版歌单广场推荐的歌单 ID 大多数不被旧 CDINFO 接口识别（code=0 但没有 cdlist），
+  // 改用 musicu 的 CgiGetDiss 按页读取；disstid 必须传数字，传字符串会报 param error。
+  // 返回 null 表示接口明确没有该歌单，交给旧接口兜底。
+  async function fetchPublicPlaylistDiss(pid, start, size) {
+    var body = {
+      comm: {
+        ct: 24, cv: 0, format: 'json', inCharset: 'utf-8', outCharset: 'utf-8', notice: 0
+      },
+      req_0: {
+        module: 'music.srfDissInfo.DissInfo',
+        method: 'CgiGetDiss',
+        param: {
+          disstid: Number(pid), dirid: 0, onlysonglist: 0,
+          song_begin: start, song_num: size, tag: 1, userinfo: 0, pic_dpi: 300
+        }
+      }
+    };
+    var res;
+    try {
+      res = await host.net.fetch(MUSICU, {
+        method: 'POST',
+        headers: { 'User-Agent': UA_BROWSER, 'Referer': 'https://y.qq.com/n/ryqq/playlist/' + pid },
+        json: body, timeout: 20000, cookies: false
+      });
+    } catch (e) {
+      throw host.sources.error('network', 'QQ 音乐歌单读取失败：' + (e && e.message ? e.message : String(e)));
+    }
+    if (!res.ok) throw host.sources.error('network', 'QQ 音乐歌单读取失败（HTTP ' + res.status + '）');
+    var text = await res.text();
+    var json = null;
+    try { json = JSON.parse(text); } catch (e) { json = null; }
+    if (!json || typeof json !== 'object') throw host.sources.error('parse', 'QQ 音乐歌单返回格式异常');
+    if (intOrNull(json.code) !== 0) throw host.sources.error('network', 'QQ 音乐歌单接口返回失败（' + asText(json.code) + '）');
+    var item = json.req_0 && typeof json.req_0 === 'object' ? json.req_0 : null;
+    if (!item) throw host.sources.error('parse', 'QQ 音乐歌单返回格式异常');
+    var itemCode = intOrNull(item.code);
+    if (itemCode !== 0) throw host.sources.error('network', 'QQ 音乐歌单接口返回失败（' + (itemCode == null ? '未知' : itemCode) + '）');
+    var data = item.data && typeof item.data === 'object' ? item.data : null;
+    var dir = data && data.dirinfo && typeof data.dirinfo === 'object' ? data.dirinfo : null;
+    if (!data || intOrNull(data.code) !== 0 || !dir) return null;
+    var rows = Array.isArray(data.songlist) ? data.songlist : [];
+    var total = asInt(dir.songnum);
+    if (!total) total = rows.length;
+    return { rows: rows, total: total };
+  }
+
+  // 公开歌单取曲：匿名读取歌单详情，不依赖当前登录账号。
+  async function getPublicPlaylistTracks(playlist, page, pageSize) {
+    var raw = playlist && typeof playlist === 'object' ? playlist : {};
+    var pid = raw.id != null
+      ? asText(raw.id)
+      : (typeof playlist === 'string' || typeof playlist === 'number' ? asText(playlist) : '');
+    if (!pid || !/^\d+$/.test(pid)) throw new Error('缺少歌单 id');
+    var p = clampInt(page, 1, 100000, 1);
+    var size = clampInt(pageSize, 1, 300, 300);
+    var start = (p - 1) * size;
+    var primary = await fetchPublicPlaylistDiss(pid, start, size);
+    if (primary) {
+      var primaryItems = mapPublicPlaylistItems(primary.rows);
+      return pageOf(primaryItems, primary.total, start + primary.rows.length < primary.total);
+    }
+    var res = await host.net.fetch(CDINFO, {
+      query: {
+        disstid: pid, type: '1', json: '1', utf8: '1', onlysong: '0', format: 'json'
+      },
+      headers: { 'User-Agent': UA, 'Referer': 'https://y.qq.com/n/ryqq/playlist/' + pid },
+      timeout: 20000, cookies: false
+    });
+    if (!res.ok) throw host.sources.error('network', 'QQ 音乐歌单读取失败（HTTP ' + res.status + '）');
+    var body = await res.json();
+    if (!body || typeof body !== 'object') throw host.sources.error('parse', 'QQ 音乐歌单返回格式异常');
+    var code = asInt(body.code);
+    var cd = body.cdlist && Array.isArray(body.cdlist) ? body.cdlist[0] : null;
+    if (code !== 0 || !cd) {
+      throw host.sources.error('not-found', 'QQ 音乐没有找到这个歌单');
+    }
+    var rows = Array.isArray(cd.songlist) ? cd.songlist : [];
+    var total = asInt(cd.songnum);
+    if (!total) total = rows.length;
+    var slice = rows.slice(start, start + size);
+    return pageOf(mapPublicPlaylistItems(slice), total, start + slice.length < total);
   }
 
   async function fetchVkey(ref, filename, bitrate, format) {

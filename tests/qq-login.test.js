@@ -178,6 +178,8 @@ function makeHarness(options = {}) {
     dislikeEnvelopeError: null,
     playlistSearchPages: [],
     playlistSearchErrorCode: null,
+    publicDiss: {},
+    publicDissError: null,
     cdinfo: {},
     cdinfoError: null,
     qrcLyric: { code: 0, data: { qrc: 1, lyric: '' } },
@@ -247,6 +249,25 @@ function makeHarness(options = {}) {
             ? replies.recommendPlaylistFeed.shift()
             : { Msg: '', List: [] };
           return response(200, { code: 0, req_0: { code: 0, data: payload } });
+        }
+        if (req.module === 'music.srfDissInfo.DissInfo' && req.method === 'CgiGetDiss') {
+          if (replies.publicDissError) throw replies.publicDissError;
+          const pid = String(req.param && req.param.disstid);
+          const entry = replies.publicDiss[pid] || {
+            code: -100006, msg: 'get diss info from tmem error',
+          };
+          if (entry.code !== 0) {
+            return response(200, { code: 0, req_0: { code: 0, data: entry } });
+          }
+          const all = Array.isArray(entry.songlist) ? entry.songlist : [];
+          const begin = Number(req.param.song_begin) || 0;
+          const num = Number(req.param.song_num) || 0;
+          const dirinfo = Object.assign({ id: Number(pid), songnum: all.length }, entry.dirinfo || {});
+          const data = Object.assign({}, entry, {
+            dirinfo,
+            songlist: all.slice(begin, begin + num),
+          });
+          return response(200, { code: 0, req_0: { code: 0, data } });
         }
         if (req.module === 'music.srfDissInfo.aiDissInfo' && req.method === 'uniform_get_Dissinfo') {
           return response(200, { code: 0, req_0: { code: 0, data: replies.daily } });
@@ -1337,7 +1358,7 @@ test('QQ 歌单搜索：search_type=3、去 HTML 标签与实体、分页、空�
   );
 });
 
-test('QQ 公开歌单取曲：匿名 GET 歌单详情、分页切片、HTML 清洗、不存在/缺 id/HTTP 失败', async () => {
+function publicPlaylistSongs() {
   const songs = [];
   for (let i = 1; i <= 3; i++) {
     songs.push({
@@ -1351,31 +1372,45 @@ test('QQ 公开歌单取曲：匿名 GET 歌单详情、分页切片、HTML 清�
       pay: { payplay: i === 2 ? 1 : 0 },
     });
   }
+  return songs;
+}
+
+test('QQ 公开歌单取曲：匿名 CgiGetDiss 数字 disstid、按页读取、HTML 清洗与空歌单', async () => {
   const h = makeHarness();
-  h.replies.cdinfo = {
-    '7039749142': {
+  h.replies.publicDiss = {
+    '9748705593': {
       code: 0,
-      cdnum: 1,
-      cdlist: [
-        {
-          disstid: '7039749142',
-          dissname: '百听不厌的周杰伦',
-          songnum: 3,
-          songlist: songs,
-        },
-      ],
+      dirinfo: { id: 9748705593, title: '抖音DJ热歌：开车必备神曲' },
+      songlist: publicPlaylistSongs(),
     },
-    '999': { code: 0, cdlist: [{ disstid: '999', songnum: 0, songlist: [] }] },
+    '999': {
+      code: 0,
+      dirinfo: { id: 999, title: '空歌单' },
+      songlist: [],
+    },
   };
-  const playlist = { id: '7039749142', name: '百听不厌的周杰伦' };
+  const playlist = { id: '9748705593', name: '抖音DJ热歌：开车必备神曲' };
   const page1 = await h.search.getPlaylistTracks(playlist, 1, 2);
-  const cdRequest = h.requests.find((r) => String(r.url).includes('fcg_ucc_getcdinfo_byids_cp.fcg'));
-  assert.ok(cdRequest, '应请求公开歌单详情接口');
-  assert.equal(cdRequest.options.query.disstid, '7039749142');
-  assert.equal(cdRequest.options.query.type, '1');
-  assert.equal(cdRequest.options.query.onlysong, '0');
-  assert.equal(cdRequest.options.cookies, false);
-  assert.equal(cdRequest.options.headers.Referer, 'https://y.qq.com/n/ryqq/playlist/7039749142');
+  const primaryReqs = h.requests.filter(
+    (r) => r.body && r.body.req_0 &&
+      r.body.req_0.module === 'music.srfDissInfo.DissInfo' &&
+      r.body.req_0.method === 'CgiGetDiss',
+  );
+  assert.equal(primaryReqs.length, 1);
+  const req = primaryReqs[0];
+  assert.equal(req.url, 'https://u.y.qq.com/cgi-bin/musicu.fcg');
+  assert.equal(typeof req.body.req_0.param.disstid, 'number');
+  assert.equal(req.body.req_0.param.disstid, 9748705593);
+  assert.equal(req.body.req_0.param.dirid, 0);
+  assert.equal(req.body.req_0.param.song_begin, 0);
+  assert.equal(req.body.req_0.param.song_num, 2);
+  assert.equal(req.options.cookies, false);
+  assert.equal(req.options.headers.Referer, 'https://y.qq.com/n/ryqq/playlist/9748705593');
+  assert.equal(
+    h.requests.some((r) => String(r.url).includes('fcg_ucc_getcdinfo_byids_cp.fcg')),
+    false,
+    '新接口成功时不应再请求旧 CDINFO',
+  );
   assert.equal(page1.total, 3);
   assert.equal(page1.items.length, 2);
   assert.equal(page1.hasMore, true);
@@ -1384,6 +1419,13 @@ test('QQ 公开歌单取曲：匿名 GET 歌单详情、分页切片、HTML 清�
   assert.equal(page1.items[1].id, 'mid2');
 
   const page2 = await h.search.getPlaylistTracks(playlist, 2, 2);
+  const primaryReqs2 = h.requests.filter(
+    (r) => r.body && r.body.req_0 && r.body.req_0.method === 'CgiGetDiss',
+  );
+  assert.equal(primaryReqs2.length, 2);
+  assert.equal(typeof primaryReqs2[1].body.req_0.param.disstid, 'number');
+  assert.equal(primaryReqs2[1].body.req_0.param.song_begin, 2);
+  assert.equal(primaryReqs2[1].body.req_0.param.song_num, 2);
   assert.equal(page2.items.length, 1);
   assert.equal(page2.items[0].title, '歌曲3');
   assert.equal(page2.hasMore, false);
@@ -1392,21 +1434,70 @@ test('QQ 公开歌单取曲：匿名 GET 歌单详情、分页切片、HTML 清�
   assert.equal(empty.items.length, 0);
   assert.equal(empty.total, 0);
   assert.equal(empty.hasMore, false);
+});
 
-  // 不存在歌单：code -1 / cdlist 空 → not-found
+test('QQ 公开歌单取曲：CgiGetDiss 不认的歌单回退旧 CDINFO，仍失败才报 not-found', async () => {
+  const h = makeHarness();
+  h.replies.cdinfo = {
+    '7039749142': {
+      code: 0,
+      cdnum: 1,
+      cdlist: [{
+        disstid: '7039749142',
+        dissname: '百听不厌的周杰伦',
+        songnum: 1,
+        songlist: [{
+          id: 900001,
+          mid: 'mid1',
+          name: '旧接口歌曲',
+          singer: [{ mid: 's1', name: '歌手1' }],
+          album: { mid: 'a1', name: '专辑1' },
+          interval: 201,
+          pay: { payplay: 0 },
+        }],
+      }],
+    },
+  };
+  const legacy = await h.search.getPlaylistTracks({ id: '7039749142' }, 1, 20);
+  assert.equal(legacy.total, 1);
+  assert.equal(legacy.items.length, 1);
+  assert.equal(legacy.items[0].title, '旧接口歌曲');
+  const primaryReq = h.requests.find(
+    (r) => r.body && r.body.req_0 && r.body.req_0.method === 'CgiGetDiss',
+  );
+  assert.ok(primaryReq, '应先尝试新版 CgiGetDiss');
+  assert.equal(typeof primaryReq.body.req_0.param.disstid, 'number');
+  const cdRequest = h.requests.find(
+    (r) => String(r.url).includes('fcg_ucc_getcdinfo_byids_cp.fcg'),
+  );
+  assert.ok(cdRequest, '新版接口失败时应回退旧 CDINFO');
+  assert.equal(cdRequest.options.query.disstid, '7039749142');
+  assert.equal(cdRequest.options.query.type, '1');
+  assert.equal(cdRequest.options.query.onlysong, '0');
+  assert.equal(cdRequest.options.cookies, false);
+  assert.equal(cdRequest.options.headers.Referer, 'https://y.qq.com/n/ryqq/playlist/7039749142');
+
   await assert.rejects(
     () => h.search.getPlaylistTracks({ id: '404' }, 1, 20),
     (e) => e.code === 'not-found',
   );
+});
+
+test('QQ 公开歌单取曲：缺 id / 非法 id 拒绝，网络异常直接抛出且不触发旧接口兜底', async () => {
+  const h = makeHarness();
   await assert.rejects(() => h.search.getPlaylistTracks({}, 1, 20), /缺少歌单 id/);
   await assert.rejects(() => h.search.getPlaylistTracks({ id: 'abc' }, 1, 20), /缺少歌单 id/);
 
-  // 网络异常抛出
   const failing = makeHarness();
-  failing.replies.cdinfoError = new Error('网络断了');
+  failing.replies.publicDissError = new Error('网络断了');
   await assert.rejects(
-    () => failing.search.getPlaylistTracks({ id: '7039749142' }, 1, 20),
+    () => failing.search.getPlaylistTracks({ id: '9748705593' }, 1, 20),
     /网络断了/,
+  );
+  assert.equal(
+    failing.requests.some((r) => String(r.url).includes('fcg_ucc_getcdinfo_byids_cp.fcg')),
+    false,
+    '网络异常不应回退旧接口重复请求',
   );
 });
 
