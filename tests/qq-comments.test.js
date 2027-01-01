@@ -270,7 +270,7 @@ function dataRequests(requests, method) {
 }
 
 test('QQ 插件声明 comments@1：只读热评/最新/楼中楼、发主楼、删自己的评论', () => {
-  assert.equal(manifest.version, '1.5.1');
+  assert.equal(manifest.version, '1.5.6');
   assert.ok(manifest.sources[0].requires.includes('comments@1'));
   const { comments } = loadPlugin();
   assert.equal(typeof comments.getComments, 'function');

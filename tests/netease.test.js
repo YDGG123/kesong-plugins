@@ -578,7 +578,7 @@ function authError(code) {
 
 test('清单声明：完整能力契约、host >=1.0.12 <2.0.0、权限与 session 槽', () => {
   assert.equal(manifest.id, 'kesong-netease');
-  assert.equal(manifest.version, '0.8.2');
+  assert.equal(manifest.version, '0.8.3');
   assert.equal(manifest.host, '>=1.0.12 <2.0.0');
   assert.ok(manifest.hosts.includes('ac.dun.163yun.com'), '评论安全校验需要放行网易易盾域名');
   assert.equal(manifest.permissions.includes('ui.web'), true, '手机号风控兜底需要打开官方登录网页');
@@ -1572,6 +1572,42 @@ test('有 secrets 里的旧会话但内存为空：首次调用自动加载并�
 });
 
 // ---------- 推荐 ----------
+
+test('推荐歌单：读取当前账号个性化推荐并映射为公开歌单 DTO', async () => {
+  const h = makeHarness({
+    routes: {
+      '/api/v1/discovery/recommend/resource': {
+        code: 200,
+        recommend: [
+          {
+            id: 991, type: 1, name: '夜晚的歌单', copywriter: '夜深了，听点慢的',
+            picUrl: 'http://p1.music.126.net/a.jpg', trackCount: 30, playCount: 12345,
+            creator: { nickname: '编辑' },
+          },
+          { id: 991, type: 1, name: '重复歌单' },
+          { id: '', name: '缺 id' },
+          { id: 992, type: 1, name: '' },
+        ],
+      },
+    },
+  });
+  await assert.rejects(() => h.recs.getRecommendedPlaylists(), authError('auth-required'));
+  await loginAs(h);
+  const list = await h.recs.getRecommendedPlaylists();
+  assert.deepEqual(list, [{
+    id: '991',
+    name: '夜晚的歌单',
+    coverUrl: 'https://p1.music.126.net/a.jpg?param=400y400',
+    creator: '编辑',
+    trackCount: 30,
+    playCount: 12345,
+    description: '夜深了，听点慢的',
+    data: { neteasePlaylistId: '991', type: 1 },
+  }]);
+  const call = h.calls.find((c) => c.apiPath === '/api/v1/discovery/recommend/resource');
+  assert.ok(call, '应请求当前账号的推荐歌单接口');
+  assert.equal(call.body.uid, undefined, '推荐歌单按登录态下发，不需要显式传 uid');
+});
 
 test('每日推荐：返回歌曲 DTO 列表', async () => {
   const h = makeHarness({

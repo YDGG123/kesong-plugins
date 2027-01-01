@@ -2488,6 +2488,109 @@ module.exports.activate = function (host) {
     return parseRecommendSongs(Array.isArray(data.songlist) ? data.songlist : []);
   }
 
+  // ---------- 推荐歌单（recommendations@1.getRecommendedPlaylists） ----------
+
+  // QQ 音乐歌单广场推荐（music.playlist.PlaylistSquare/GetRecommendFeed）：
+  // 公开推荐歌单 feed，不依赖账号态楼层（登录态 RecommendFeed 的楼层会变化，
+  // 且 201/202 等楼层是每日推荐、自有歌单等入口，不适合当推荐歌单来源）。
+  var RECOMMEND_PLAYLIST_OFFSETS = [0, 12, 24, 36];
+  var RECOMMEND_PLAYLIST_OFFSET_KEY = 'recommend.playlist.offset.v1';
+
+  function nextRecommendPlaylistOffset() {
+    var index = 0;
+    try {
+      index = asInt(host.storage.get(RECOMMEND_PLAYLIST_OFFSET_KEY));
+    } catch (e) {
+      index = 0;
+    }
+    if (index < 0 || index >= RECOMMEND_PLAYLIST_OFFSETS.length) index = 0;
+    return index;
+  }
+
+  async function callRecommendPlaylistFeed(size, from) {
+    var body = {
+      comm: {
+        ct: 24, cv: 0, format: 'json', inCharset: 'utf-8', outCharset: 'utf-8', notice: 0
+      },
+      req_0: {
+        module: 'music.playlist.PlaylistSquare',
+        method: 'GetRecommendFeed',
+        param: { From: from, Size: size }
+      }
+    };
+    var res;
+    try {
+      res = await host.net.fetch(MUSICU, {
+        method: 'POST',
+        headers: { 'User-Agent': UA_BROWSER, 'Referer': REFERER },
+        json: body, timeout: 18000, cookies: false
+      });
+    } catch (e) {
+      throw host.sources.error('network', 'QQ 音乐推荐歌单请求失败：' + (e && e.message ? e.message : String(e)));
+    }
+    if (!res.ok) throw host.sources.error('network', 'QQ 音乐推荐歌单失败（HTTP ' + res.status + '）');
+    var text = await res.text();
+    var json = null;
+    try { json = JSON.parse(text); } catch (e) { json = null; }
+    if (!json || typeof json !== 'object') throw host.sources.error('parse', 'QQ 音乐推荐歌单返回格式异常');
+    var globalCode = intOrNull(json.code);
+    var item = json.req_0 && typeof json.req_0 === 'object' ? json.req_0 : null;
+    var code = item ? intOrNull(item.code) : null;
+    if (globalCode !== 0 || !item || code !== 0 || !item.data || typeof item.data !== 'object') {
+      throw host.sources.error('recommendation', 'QQ 音乐推荐歌单暂时拿不到，稍后再试');
+    }
+    return item.data;
+  }
+
+  function recommendedPlaylistFromSquareItem(item) {
+    var playlist = item && item.Playlist && typeof item.Playlist === 'object' ? item.Playlist : null;
+    var basic = playlist && playlist.basic && typeof playlist.basic === 'object' ? playlist.basic : null;
+    if (!basic) return null;
+    var id = asText(basic.tid);
+    if (!id || !/^\d+$/.test(id)) return null;
+    var name = plainText(basic.title);
+    if (!name) return null;
+    var creator = basic.creator && typeof basic.creator === 'object'
+      ? plainText(basic.creator.nick)
+      : '';
+    var cover = basic.cover && typeof basic.cover === 'object' ? basic.cover : {};
+    var coverUrl = httpsImage(cover.medium_url) || httpsImage(cover.small_url) || httpsImage(cover.big_url) || '';
+    var description = plainText(String(basic.desc == null ? '' : basic.desc).replace(/<br\s*\/?>/gi, ' '));
+    if (description.length > 300) description = description.slice(0, 300);
+    return {
+      id: id,
+      name: name,
+      coverUrl: coverUrl,
+      creator: creator,
+      trackCount: asInt(basic.song_cnt),
+      playCount: asInt(basic.play_cnt),
+      description: description,
+      data: { dissid: id }
+    };
+  }
+
+  async function getRecommendedPlaylists() {
+    await requireSession();
+    var offsetIndex = nextRecommendPlaylistOffset();
+    var data = await callRecommendPlaylistFeed(12, RECOMMEND_PLAYLIST_OFFSETS[offsetIndex]);
+    var rows = data && Array.isArray(data.List) ? data.List : [];
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < rows.length && out.length < 12; i++) {
+      var dto = recommendedPlaylistFromSquareItem(rows[i]);
+      if (!dto || seen[dto.id]) continue;
+      seen[dto.id] = true;
+      out.push(dto);
+    }
+    if (out.length > 0) {
+      try {
+        host.storage.set(RECOMMEND_PLAYLIST_OFFSET_KEY,
+          (offsetIndex + 1) % RECOMMEND_PLAYLIST_OFFSETS.length);
+      } catch (e) {}
+    }
+    return out;
+  }
+
   async function getFmChannels() {
     return fmEntries();
   }
@@ -3782,7 +3885,8 @@ module.exports.activate = function (host) {
         getRecommendationEntries: getRecommendationEntries,
         getFmOptions: getFmOptions,
         getFmTracks: getFmTracks,
-        reportFmFeedback: reportFmFeedback
+        reportFmFeedback: reportFmFeedback,
+        getRecommendedPlaylists: getRecommendedPlaylists
       },
       'comments@1': {
         getComments: getComments,

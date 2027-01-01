@@ -1162,6 +1162,44 @@ module.exports.activate = function (host) {
     return items;
   }
 
+  // 当前账号的个性化推荐歌单（登录态 /api/v1/discovery/recommend/resource）：
+  // 返回「每日推荐歌单 / 猜你喜欢歌单」列表，打开时走 search@1.getPlaylistTracks。
+  async function getRecommendedPlaylists() {
+    await ensureSession();
+    var json = await eapi('/api/v1/discovery/recommend/resource', {}, { timeout: 20000 });
+    ensureOk(json, '获取推荐歌单');
+    var list = Array.isArray(json.recommend) ? json.recommend : [];
+    var items = [];
+    var seen = {};
+    for (var i = 0; i < list.length; i++) {
+      var raw = list[i];
+      if (!raw || typeof raw !== 'object') continue;
+      var id = asText(raw.id);
+      if (!id || seen[id]) continue;
+      var name = asText(raw.name);
+      if (!name) continue;
+      seen[id] = true;
+      var creator = '';
+      if (raw.creator && typeof raw.creator === 'object') {
+        creator = asText(raw.creator.nickname || raw.creator.name);
+      }
+      var description = asText(raw.copywriter || raw.description || raw.desc);
+      if (description.length > 300) description = description.slice(0, 300);
+      items.push({
+        id: id,
+        name: name,
+        coverUrl: coverUrl(raw.picUrl || raw.coverUrl || raw.picurl, 400),
+        creator: creator,
+        trackCount: asInt(raw.trackCount != null ? raw.trackCount : raw.track_count),
+        playCount: asInt(raw.playCount != null ? raw.playCount : raw.playcount),
+        description: description,
+        data: { neteasePlaylistId: id, type: asInt(raw.type) },
+      });
+      if (items.length >= 12) break;
+    }
+    return items;
+  }
+
   function getFmChannels() {
     return [{ id: 'fm', name: '私人漫游', hint: '网易云私人 FM', personal: true }];
   }
@@ -2333,6 +2371,7 @@ module.exports.activate = function (host) {
         getFmTracks: getFmTracks,
         reportFmFeedback: reportFmFeedback,
         reportDailyFeedback: reportDailyFeedback,
+        getRecommendedPlaylists: getRecommendedPlaylists,
       },
       'mutations@1': {
         likeSong: likeSong,

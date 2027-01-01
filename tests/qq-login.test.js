@@ -172,6 +172,7 @@ function makeHarness(options = {}) {
       Ext: { scene_sub_title: '晚上好呀' },
     },
     recommendErrorCode: null,
+    recommendPlaylistFeed: [],
     dislikePages: [],
     dislikeWrite: { Retcode: 0 },
     dislikeEnvelopeError: null,
@@ -240,6 +241,12 @@ function makeHarness(options = {}) {
         }
         if (replies.recommendErrorCode != null) {
           return response(200, { code: 0, req_0: { code: replies.recommendErrorCode, data: null } });
+        }
+        if (req.module === 'music.playlist.PlaylistSquare' && req.method === 'GetRecommendFeed') {
+          const payload = replies.recommendPlaylistFeed.length
+            ? replies.recommendPlaylistFeed.shift()
+            : { Msg: '', List: [] };
+          return response(200, { code: 0, req_0: { code: 0, data: payload } });
         }
         if (req.module === 'music.srfDissInfo.aiDissInfo' && req.method === 'uniform_get_Dissinfo') {
           return response(200, { code: 0, req_0: { code: 0, data: replies.daily } });
@@ -882,6 +889,7 @@ test('推荐能力声明：猜你喜欢个人频道与模式目录接口', async
   assert.equal(typeof h.recs.getFmOptions, 'function');
   assert.equal(typeof h.recs.getFmTracks, 'function');
   assert.equal(typeof h.recs.reportFmFeedback, 'function');
+  assert.equal(typeof h.recs.getRecommendedPlaylists, 'function');
   const entries = await h.recs.getRecommendationEntries();
   assert.deepEqual(entries.map((e) => [e.id, e.name, e.personal, e.icon]), [
     ['guess', '猜你喜欢', true, 'heart'],
@@ -969,6 +977,120 @@ test('推荐接口凭证失效统一转为重新登录错误', async () => {
   h.replies.recommendErrorCode = null;
 });
 
+test('推荐歌单：读取歌单广场推荐 feed、去重并映射为公开歌单 DTO', async () => {
+  const h = makeHarness();
+  await assert.rejects(() => h.recs.getRecommendedPlaylists(), /重新登录/);
+  await h.auth.smsLogin('13800138000', '123456');
+  h.replies.recommendPlaylistFeed = [{
+    Msg: '',
+    List: [
+      {
+        Playlist: {
+          basic: {
+            tid: 7342221349,
+            title: '一网打尽！抖音最热门BGM',
+            desc: '精选热门 BGM<br>持续更新 &amp; 推荐',
+            cover: {
+              small_url: 'http://qpic.y.qq.com/small.jpg',
+              medium_url: 'http://qpic.y.qq.com/medium.jpg',
+              big_url: 'https://qpic.y.qq.com/big.jpg',
+            },
+            creator: { nick: '是亦辰哟' },
+            song_cnt: 714,
+            play_cnt: 43052950,
+          },
+        },
+      },
+      {
+        Playlist: {
+          basic: {
+            tid: '7342221349',
+            title: '重复歌单',
+            cover: { medium_url: 'https://qpic.y.qq.com/dup.jpg' },
+          },
+        },
+      },
+      { Playlist: { basic: { tid: 'abc', title: '非法歌单 id' } } },
+      { Playlist: { basic: { tid: 123, title: '   ' } } },
+      { Playlist: { content: { v_item: [] } } },
+      {
+        Playlist: {
+          basic: {
+            tid: 7990883804,
+            title: '百首爆火热歌',
+            desc: '',
+            cover: { small_url: 'http://qpic.y.qq.com/second.jpg' },
+            creator: { nick: '风筝从云里来' },
+            song_cnt: 495,
+            play_cnt: 9191986,
+          },
+        },
+      },
+    ],
+  }];
+  const list = await h.recs.getRecommendedPlaylists();
+  assert.deepEqual(list.map((item) => item.id), ['7342221349', '7990883804']);
+  const first = list[0];
+  assert.equal(first.name, '一网打尽！抖音最热门BGM');
+  assert.equal(first.coverUrl, 'https://qpic.y.qq.com/medium.jpg');
+  assert.equal(first.creator, '是亦辰哟');
+  assert.equal(first.trackCount, 714);
+  assert.equal(first.playCount, 43052950);
+  assert.equal(first.description, '精选热门 BGM 持续更新 & 推荐');
+  assert.deepEqual(first.data, { dissid: '7342221349' });
+  assert.equal(list[1].coverUrl, 'https://qpic.y.qq.com/second.jpg');
+  assert.equal(list[1].creator, '风筝从云里来');
+  const feedReqs = h.requests.filter(
+    (r) => r.body && r.body.req_0 && r.body.req_0.module === 'music.playlist.PlaylistSquare',
+  );
+  assert.equal(feedReqs.length, 1);
+  assert.equal(feedReqs[0].body.req_0.method, 'GetRecommendFeed');
+  assert.deepEqual(feedReqs[0].body.req_0.param, { From: 0, Size: 12 });
+  assert.equal(feedReqs[0].body.comm.ct, 24);
+  assert.equal(feedReqs[0].body.comm.cv, 0);
+});
+
+test('推荐歌单：连续刷新轮换 GetRecommendFeed 的 From 偏移并持久化', async () => {
+  const h = makeHarness();
+  await h.auth.smsLogin('13800138000', '123456');
+  for (let i = 0; i < 5; i++) {
+    h.replies.recommendPlaylistFeed = [{
+      Msg: '',
+      List: [{
+        Playlist: {
+          basic: {
+            tid: 9000 + i,
+            title: '歌单 ' + i,
+            cover: { medium_url: 'https://qpic.y.qq.com/' + i + '.jpg' },
+          },
+        },
+      }],
+    }];
+    const list = await h.recs.getRecommendedPlaylists();
+    assert.equal(list[0].name, '歌单 ' + i);
+  }
+  const feedReqs = h.requests.filter(
+    (r) => r.body && r.body.req_0 && r.body.req_0.module === 'music.playlist.PlaylistSquare',
+  );
+  assert.deepEqual(
+    feedReqs.map((r) => r.body.req_0.param),
+    [
+      { From: 0, Size: 12 },
+      { From: 12, Size: 12 },
+      { From: 24, Size: 12 },
+      { From: 36, Size: 12 },
+      { From: 0, Size: 12 },
+    ],
+  );
+});
+
+test('推荐歌单：接口失败时返回推荐暂时不可用错误', async () => {
+  const h = makeHarness();
+  await h.auth.smsLogin('13800138000', '123456');
+  h.replies.recommendErrorCode = 500;
+  await assert.rejects(() => h.recs.getRecommendedPlaylists(), /暂时拿不到，稍后再试/);
+  h.replies.recommendErrorCode = null;
+});
 
 test('不喜欢列表：未登录要求登录，按页拉取并解析「歌手 - 歌名」与时间', async () => {
   const h = makeHarness();

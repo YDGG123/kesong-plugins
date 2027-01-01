@@ -2569,6 +2569,108 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
     return await fetchDailyRecommend(session);
   }
 
+  // ---------- 推荐歌单（recommendations@1.getRecommendedPlaylists） ----------
+
+  function recommendedPlaylistFromRow(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var gid = firstText([raw.global_collection_id, raw.gid, raw.collection_id]);
+    var specialNum = firstPositiveInt([raw.specialid, raw.special_id, raw.specialId]);
+    var name = plainText(firstText([raw.specialname, raw.special_name, raw.name, raw.title]));
+    // 宿主打开公开歌单只走 data.gid（getPublicPlaylistTracks），只有 specialid
+    // 的行虽然能显示但点开会失败，这里直接丢弃，避免出现死卡片。
+    if (!gid || !name) return null;
+    var id = gid;
+    var cover = playlistCover(firstText([
+      raw.imgurl, raw.img, raw.flexible_cover, raw.cover, raw.pic, raw.coverUrl
+    ]));
+    var creator = plainText(firstText([raw.nickname, raw.nick_name, raw.creator_name]));
+    var description = plainText(firstText([raw.intro, raw.description, raw.desc]));
+    if (description.length > 300) description = description.slice(0, 300);
+    var trackCount = asInt(firstText([
+      raw.song_count, raw.songcount, raw.track_count, raw.count
+    ]));
+    var playCount = asInt(firstText([
+      raw.play_count, raw.playcount, raw.total_play_count, raw.listencount
+    ]));
+    return {
+      id: id,
+      name: name,
+      coverUrl: cover,
+      creator: creator,
+      trackCount: trackCount,
+      playCount: playCount,
+      description: description,
+      data: { gid: gid, specialid: specialNum }
+    };
+  }
+
+  // 酷狗「推荐歌单」接口（specialrec.service/v2/special_recommend）：
+  // 带账号 cookie 时按当前账号口味下发；推荐卡片带 global_collection_id，
+  // 打开时由 search@1.getPlaylistTracks 用 data.gid 读取曲目。
+  async function getRecommendedPlaylists() {
+    var session = await requireSession();
+    var dev = await loadDevice();
+    var clienttime = unixNow();
+    var body = {
+      appid: APP_ID,
+      mid: dev.mid,
+      clientver: CLIENT_VER,
+      platform: 'android',
+      clienttime: String(clienttime),
+      userid: session.userid,
+      module_id: 1,
+      page: 1,
+      pagesize: 20,
+      key: await md5Hex(String(APP_ID) + ANDROID_SALT + CLIENT_VER + clienttime),
+      special_recommend: {
+        withtag: 1,
+        withsong: 0,
+        sort: 1,
+        ugc: 1,
+        is_selected: 0,
+        withrecommend: 1,
+        area_code: 1,
+        categoryid: 0
+      },
+      req_multi: 1,
+      retrun_min: 5,
+      return_special_falg: 1
+    };
+    var json = await postSigned(GW + '/v2/special_recommend', body, {
+      headers: extend({ 'x-router': 'specialrec.service.kugou.com' }, {
+        'Cookie': 'token=' + session.token + '; userid=' + session.userid
+      }),
+      // body.key 用同一个 clienttime 计算，query 也固定用它，避免跨秒时两处不一致。
+      params: { clienttime: String(clienttime) },
+      what: '酷狗推荐歌单'
+    });
+    if (isDeadResponse(json)) {
+      throw host.sources.error('auth-required', '酷狗登录已失效，请重新登录');
+    }
+    if (!json || typeof json !== 'object' ||
+        (json.status != null && asInt(json.status) !== 1) ||
+        (json.error_code != null && asInt(json.error_code) !== 0)) {
+      var detail = json && (json.error_code != null ? json.error_code : json.status);
+      throw new Error('酷狗推荐歌单没读到（' + (detail != null ? detail : '未知错误') + '）');
+    }
+    var data = json.data && typeof json.data === 'object' ? json.data : {};
+    var rows = Array.isArray(data.special_list) ? data.special_list
+      : (Array.isArray(data.info) ? data.info : (Array.isArray(data.list) ? data.list : []));
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < rows.length; i++) {
+      var item = recommendedPlaylistFromRow(rows[i]);
+      if (!item) continue;
+      var special = item.data && item.data.specialid ? 'special:' + item.data.specialid : '';
+      if (seen[item.id] || (special && seen[special])) continue;
+      seen[item.id] = true;
+      if (special) seen[special] = true;
+      out.push(item);
+      if (out.length >= 12) break;
+    }
+    return out;
+  }
+
   async function getFmChannels() {
     return [
       { id: 'normal', name: '智能红心' },
@@ -3435,7 +3537,8 @@ var UA_LOGIN_SMS = 'Android16-1070-11520-130-0-LOGIN-wifi';
         getDailySongs: getDailySongs,
         getFmChannels: getFmChannels,
         getFmTracks: getFmTracks,
-        reportFmFeedback: reportFmFeedback
+        reportFmFeedback: reportFmFeedback,
+        getRecommendedPlaylists: getRecommendedPlaylists
       },
       'comments@1': {
         getComments: getComments,

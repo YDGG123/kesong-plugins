@@ -61,6 +61,7 @@ function loadPlugin({ loggedIn = false } = {}) {
     }));
   }
   const replies = {
+    recommendPlaylists: { status: 1, error_code: 0, data: { special_list: [] } },
     rankHot: {
       status: 1,
       err_code: 0,
@@ -115,6 +116,7 @@ function loadPlugin({ loggedIn = false } = {}) {
         if (!/^https:\/\//i.test(String(url))) throw new Error('仅允许 HTTPS 请求');
         const u = new URL(String(url));
         if (u.hostname !== 'gateway.kugou.com') throw new Error('域名未在白名单：' + u.hostname);
+        if (u.pathname === '/v2/special_recommend') return response(replies.recommendPlaylists);
         if (u.pathname === '/r/v1/rank/topliked') return response(replies.rankHot);
         if (u.pathname === '/r/v1/rank/newest') return response(replies.rankLatest);
         if (u.pathname === '/mcomment/v1/hot_replylist') return response(replies.replyList);
@@ -164,6 +166,7 @@ function loadPlugin({ loggedIn = false } = {}) {
   moduleObj.exports.activate(host);
   return {
     comments: host.sources.registered.capabilities['comments@1'],
+    recs: host.sources.registered.capabilities['recommendations@1'],
     requests,
     replies,
     secrets,
@@ -186,7 +189,7 @@ const song = {
 };
 
 test('酷狗插件声明 comments@1 与完整评论读写能力', () => {
-  assert.equal(manifest.version, '1.3.2');
+  assert.equal(manifest.version, '1.3.4');
   assert.ok(manifest.sources[0].requires.includes('comments@1'));
   const { comments } = loadPlugin();
   assert.equal(typeof comments.getComments, 'function');
@@ -379,5 +382,64 @@ test('酷狗缺少 mixsongid 时读评论给出明确错误且不发请求', asy
     () => comments.getComments({ id: 'hash-only', title: '无 ID', data: {} }, 'hot', '', 10),
     /缺少评论所需的信息/
   );
+  assert.equal(requests.length, 0);
+});
+
+
+test('推荐歌单：带账号 Cookie 拉取酷狗推荐歌单并映射为公开歌单 DTO', async () => {
+  const { recs, requests, replies } = loadPlugin({ loggedIn: true });
+  assert.equal(typeof recs.getRecommendedPlaylists, 'function');
+  replies.recommendPlaylists = {
+    status: 1,
+    error_code: 0,
+    data: {
+      has_next: 1,
+      special_list: [
+        { specialid: 6179624, specialname: '只有 specialid 的歌单不能打开' },
+        {
+          specialid: 6179625,
+          global_collection_id: 'collection_3_410509924_48_0',
+          specialname: '小资情调，与下午茶绝配',
+          imgurl: 'http://c1.kgimg.com/custom/{size}/a.jpg',
+          nickname: '陈燃潇潇',
+          intro: '咖啡店适用曲目，爵士偏多',
+          play_count: 3995452,
+          song_count: 40,
+        },
+        { specialid: 6179625, specialname: '重复歌单' },
+        { global_collection_id: 'collection_3_1_2_0', specialname: '  ' },
+      ],
+    },
+  };
+  const list = await recs.getRecommendedPlaylists();
+  assert.equal(list.length, 1);
+  const item = list[0];
+  assert.equal(item.id, 'collection_3_410509924_48_0');
+  assert.equal(item.name, '小资情调，与下午茶绝配');
+  assert.equal(item.coverUrl, 'https://c1.kgimg.com/custom/480/a.jpg');
+  assert.equal(item.creator, '陈燃潇潇');
+  assert.equal(item.trackCount, 40);
+  assert.equal(item.playCount, 3995452);
+  assert.equal(item.description, '咖啡店适用曲目，爵士偏多');
+  assert.deepEqual(item.data, { gid: 'collection_3_410509924_48_0', specialid: 6179625 });
+
+  const req = requests[requests.length - 1];
+  assert.equal(new URL(req.url).pathname, '/v2/special_recommend');
+  assert.equal(req.options.headers['x-router'], 'specialrec.service.kugou.com');
+  assert.match(req.options.headers.Cookie, /token=kg-token-1/);
+  assert.match(req.options.headers.Cookie, /userid=4242/);
+  const body = JSON.parse(req.options.body);
+  assert.equal(body.userid, '4242');
+  assert.equal(body.appid, 3116);
+  assert.equal(body.clientver, 11440);
+  assert.equal(body.special_recommend.withsong, 0);
+  assert.equal(body.special_recommend.categoryid, 0);
+  assert.equal(String(req.options.query.clienttime), body.clienttime);
+  assert.equal(req.options.query.signature, verifySignature(req.options.query, req.options.body));
+});
+
+test('推荐歌单：未登录时不请求酷狗推荐接口', async () => {
+  const { recs, requests } = loadPlugin();
+  await assert.rejects(() => recs.getRecommendedPlaylists(), /还没登录酷狗账号/);
   assert.equal(requests.length, 0);
 });
