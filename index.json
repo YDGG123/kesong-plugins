@@ -4,9 +4,9 @@
   "plugins": [
     {
       "id": "kesong-qq",
-      "version": "1.5.1",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.15/kesong-qq-1.5.1.mplugin",
-      "sha256": "614bcbad0bd5cd65b5ee2b39e6ecebd444d29338948ce6265e2433a6d6a586e4",
+      "version": "1.5.7",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.16/kesong-qq-1.5.7.mplugin",
+      "sha256": "11cfd668ba1e8ea19e99333ef71d07e606d41bf3715cd1bf9cbab4520e05415a",
       "name": "QQ 音乐",
       "author": "可颂",
       "description": "可颂官方 QQ 音乐插件：搜索（歌曲与歌单）、vkey 取流、歌词、歌曲评论（最热 / 最新、楼中楼热评读取，发评论、删除自己的评论）、QQ 音乐账号（微信扫码 / 手机 QQ 扫码 / QQ 音乐 App 扫码 / 手机号验证码登录、歌单、喜欢、每日推荐、猜你喜欢（听歌模式与音乐风格）、会员、不喜欢同步与云端写入）。"
@@ -14,7 +14,7 @@
     {
       "id": "kesong-qqbackup",
       "version": "1.0.0",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.15/kesong-qqbackup-1.0.0.mplugin",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.16/kesong-qqbackup-1.0.0.mplugin",
       "sha256": "478bde86627f6617b7406cc4c0b9fc8d413bac5d5efce5a767d38b1199a92dce",
       "name": "QQ 音乐补源",
       "author": "可颂",
@@ -23,7 +23,7 @@
     {
       "id": "kesong-jbsou",
       "version": "1.0.3",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.15/kesong-jbsou-1.0.3.mplugin",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.16/kesong-jbsou-1.0.3.mplugin",
       "sha256": "6f5f192c41d6187ae8f098edfcae528c52693a16910001dc3495ee4e3b939d43",
       "name": "煎饼搜补源",
       "author": "可颂",
@@ -32,7 +32,7 @@
     {
       "id": "kesong-buguyy",
       "version": "1.0.2",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.15/kesong-buguyy-1.0.2.mplugin",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.16/kesong-buguyy-1.0.2.mplugin",
       "sha256": "dc373cd89a55667ee164471e7ddca6b760e83d56bcd1e9565ab05afbc7cbddfe",
       "name": "布谷补源",
       "author": "可颂",
@@ -41,7 +41,7 @@
     {
       "id": "kesong-mitu",
       "version": "1.0.3",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.15/kesong-mitu-1.0.3.mplugin",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.16/kesong-mitu-1.0.3.mplugin",
       "sha256": "bc060f66f49785b07343ea3e75600fca2f22d71d8d81e523db84d4602e86fcd5",
       "name": "米兔补源",
       "author": "可颂",
@@ -49,18 +49,18 @@
     },
     {
       "id": "kesong-kugou",
-      "version": "1.3.2",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.15/kesong-kugou-1.3.2.mplugin",
-      "sha256": "182409600245755a2cb85a25ab869a41dacf1394091dd7c86db510daf6a896a7",
+      "version": "1.3.4",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.16/kesong-kugou-1.3.4.mplugin",
+      "sha256": "051402ce1b15ba238c5443e821a4c68fe524ec31866a9457b9a4a655b71f82ed",
       "name": "酷狗音乐",
       "author": "可颂",
       "description": "可颂官方酷狗音乐插件：搜索（歌曲与歌单）、取流、歌词、歌曲评论（最热 / 最新、楼层回复读取，发评论、回复、删除自己的评论）、账号歌单与每日推荐 / 私人 FM。"
     },
     {
       "id": "kesong-netease",
-      "version": "0.8.2",
-      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.15/kesong-netease-0.8.2.mplugin",
-      "sha256": "d5134e03ec739f25fee05a1caa12174503f26f669ca28d7e521be332b0cb1f82",
+      "version": "0.8.3",
+      "url": "https://github.com/YDGG123/kesong-plugins/releases/download/plugins-v1.0.16/kesong-netease-0.8.3.mplugin",
+      "sha256": "5ea260ef9e140a16d2b61a012019cc133a9d2856caa41b26b88615443a5ae93a",
       "name": "网易云音乐",
       "author": "可颂",
       "description": "可颂官方网易云音乐插件：扫码（网易云音乐 App / 微信）与官方手机号登录（移动版官方网页）、搜索（歌曲与歌单）、取流、歌词、账号歌单、每日推荐、私人漫游（听歌模式与场景）、云端写入、歌曲评论（读取、发表、回复、删除与点赞）。"
